@@ -1,0 +1,215 @@
+// Contrato do @ogoulart/billing. Inspirado nos plugins de assinatura do Better Auth (Stripe/Chargebee):
+// referenceId (usuário ou organização), ganchos de ciclo de vida. A diferença é que o gateway é um
+// adaptador: o estado da assinatura é nosso, e o gateway só cobra e avisa. O catálogo (planos, gates,
+// cupons) pode vir do código ou do banco, editado num painel.
+
+export type Interval = 'week' | 'month' | 'quarter' | 'semester' | 'year';
+
+export type Price = {
+  /** Centavos (BRL). */
+  amount: number;
+  interval: Interval;
+  /** Id do preço/produto no gateway. Sem ele, o adaptador cria ou acha pelo externalId. */
+  priceId?: string;
+};
+
+/** Valor de um gate: liga/desliga, ou limite (`null` = sem limite). */
+export type FeatureValue = boolean | number | null;
+
+/** Gate declarado pelo app. O valor de cada plano mora no catálogo; o padrão vale para quem não tem plano. */
+export type FeatureDef =
+  | { type: 'flag'; default: boolean; label?: string; description?: string }
+  | { type: 'limit'; default: number | null; label?: string; description?: string };
+
+export type FeatureRegistry = Record<string, FeatureDef>;
+
+export type Plan = {
+  /** Identificador estável (vai para o banco e para o gateway como externalId). Minúsculas. */
+  name: string;
+  /** Nome que aparece no checkout e na fatura. */
+  title: string;
+  description?: string;
+  imageUrl?: string;
+  price: Price;
+  /** Preço anual opcional: `upgrade({ annual: true })`. */
+  annual?: Price;
+  /** Valores dos gates (`FeatureRegistry`). O que faltar cai no padrão do registro. */
+  features?: Record<string, FeatureValue>;
+  /** @deprecated use `features`. Continua lido para compatibilidade. */
+  limits?: Record<string, number>;
+  /** Teste grátis no gateway (cartão). Um por referenceId, em qualquer plano. */
+  freeTrial?: { days: number };
+  /** Aparece na vitrine (`publicPlans`). Plano interno (teste, cortesia) fica `false`. Padrão: true. */
+  public?: boolean;
+  /** Arquivado: não vende mais; quem assina continua. */
+  archived?: boolean;
+  /** Ordem na vitrine. */
+  sort?: number;
+};
+
+/**
+ * - incomplete: checkout criado, ainda não pago
+ * - trialing / active: com acesso
+ * - past_due: cobrança do ciclo falhou, gateway ainda tentando (mantém acesso)
+ * - canceled: encerrada; o acesso vai até `periodEnd`
+ * - incomplete_expired: checkout abandonado
+ */
+export type Status = 'incomplete' | 'incomplete_expired' | 'trialing' | 'active' | 'past_due' | 'canceled';
+
+export type Subscription = {
+  id: string;
+  referenceId: string;
+  plan: string;
+  annual: boolean;
+  status: Status;
+  /** Gateway (`abacatepay`), ou concedida pelo app: `trial`, `courtesy` (e o legado `cortesia`). */
+  provider: string;
+  providerCustomerId: string | null;
+  providerSubscriptionId: string | null;
+  providerCheckoutId: string | null;
+  periodStart: Date | null;
+  periodEnd: Date | null;
+  /** Cancelada pela pessoa: não renova, mas o acesso vai até `periodEnd`. */
+  cancelAtPeriodEnd: boolean;
+  canceledAt: Date | null;
+  endedAt: Date | null;
+  trialStart: Date | null;
+  trialEnd: Date | null;
+  /** Valor cobrado por ciclo (com cupom), congelado na criação: mudar o catálogo não mexe em quem já assina. */
+  amount: number | null;
+  interval: Interval | null;
+  coupon: string | null;
+  createdAt: Date;
+  updatedAt: Date;
+};
+
+/** Desconto válido em todas as cobranças da assinatura (Pix Automático não muda o valor depois). */
+export type Coupon = {
+  /** Maiúsculas, 3 a 32 de A-Z, 0-9, _ e -. */
+  code: string;
+  kind: 'percent' | 'fixed';
+  /** percent: 1 a 99 (%). fixed: centavos. */
+  value: number;
+  /** Planos em que vale; `null` = todos. */
+  plans: string[] | null;
+  /** Usos no total; `null` = sem limite. Cada referência usa uma vez. */
+  maxRedemptions: number | null;
+  startsAt: Date | null;
+  expiresAt: Date | null;
+  active: boolean;
+  notes: string | null;
+  createdAt: Date;
+};
+
+/** Valor de gate fixado para uma referência, por cima do plano (cortesia, cliente especial, teste de módulo). */
+export type Override = {
+  referenceId: string;
+  feature: string;
+  value: FeatureValue;
+  expiresAt: Date | null;
+  note: string | null;
+  createdAt: Date;
+};
+
+export type Customer = { referenceId: string; email: string; name?: string | null; taxId?: string | null; cellphone?: string | null };
+
+/** Evento do gateway já traduzido. O adaptador só traduz; quem decide o estado é o core. */
+export type BillingEvent =
+  | { type: 'subscription.activated'; providerSubscriptionId: string; providerCheckoutId: string | null; providerCustomerId: string | null; externalId: string | null; at: Date; trialEnd: Date | null }
+  | { type: 'subscription.renewed'; providerSubscriptionId: string; at: Date }
+  | { type: 'subscription.payment_failed'; providerSubscriptionId: string; attempt: number | null }
+  /** `exhausted`: o gateway desistiu de cobrar (fim das retentativas); acesso termina já. */
+  | { type: 'subscription.canceled'; providerSubscriptionId: string; at: Date; exhausted: boolean }
+  /** Estorno ou chargeback: acesso termina já. */
+  | { type: 'payment.reversed'; providerCheckoutId: string; at: Date; reason: 'refund' | 'dispute' }
+  | { type: 'ignored' };
+
+export type WebhookInput = { rawBody: string; headers: Record<string, string | string[] | undefined>; query: Record<string, string | undefined> };
+
+export type ParsedWebhook = { id: string; name: string; payload: unknown; event: BillingEvent };
+
+export type Provider = {
+  id: string;
+  capabilities: {
+    /** O gateway sabe cancelar só no fim do ciclo (Stripe sim; AbacatePay cancela na hora). */
+    cancelAtPeriodEnd: boolean;
+    portal: boolean;
+  };
+  /** Cria (ou acha) o produto/preço e devolve o id. Idempotente: o valor entra na chave (cupom = outro produto). */
+  ensurePrice(plan: Plan, price: Price, annual: boolean, trialDays: number | null): Promise<string>;
+  ensureCustomer(customer: Customer): Promise<string>;
+  createCheckout(input: {
+    subscriptionId: string;
+    priceId: string;
+    customerId: string;
+    successUrl: string;
+    cancelUrl: string;
+  }): Promise<{ checkoutId: string; url: string }>;
+  /** Cancela no gateway: sem cobranças futuras. */
+  cancel(providerSubscriptionId: string): Promise<void>;
+  portal(input: { customerId: string; checkoutId: string; returnUrl: string }): Promise<{ url: string }>;
+  /** Lança `WebhookError` se o segredo ou a assinatura não batem. */
+  parseWebhook(input: WebhookInput): ParsedWebhook;
+  /** Recupera o vínculo quando o evento chega sem o checkout (ex.: trial_started). */
+  findSubscription?(providerSubscriptionId: string): Promise<{ checkoutId: string | null; externalId: string | null } | null>;
+};
+
+export type Store = {
+  insert(s: Omit<Subscription, 'createdAt' | 'updatedAt'>): Promise<Subscription>;
+  update(id: string, patch: Partial<Omit<Subscription, 'id' | 'createdAt' | 'updatedAt'>>): Promise<Subscription>;
+  byId(id: string): Promise<Subscription | null>;
+  byProviderSubscription(provider: string, providerSubscriptionId: string): Promise<Subscription | null>;
+  byProviderCheckout(provider: string, providerCheckoutId: string): Promise<Subscription | null>;
+  /** Mais recentes primeiro. */
+  list(referenceId: string): Promise<Subscription[]>;
+  /** Grava o evento cru. `false` se o id já existia (retentativa do gateway). */
+  recordEvent(provider: string, id: string, name: string, payload: unknown): Promise<boolean>;
+  /** Tudo dentro de `fn` vê o mesmo snapshot e trava a referência (evita duas assinaturas ativas). */
+  transaction<T>(fn: (store: Store) => Promise<T>): Promise<T>;
+  lockReference(referenceId: string): Promise<void>;
+  /** Catálogo editável (planos, cupons, overrides). Sem ele, os planos vêm de `plans` no código. */
+  catalog?: CatalogStore;
+};
+
+export type SubscriptionFilter = { status?: Status[]; referenceId?: string; plan?: string; limit?: number; offset?: number };
+
+export type CatalogStore = {
+  listPlans(): Promise<Plan[]>;
+  getPlan(name: string): Promise<Plan | null>;
+  savePlan(plan: Plan): Promise<void>;
+  listCoupons(): Promise<Coupon[]>;
+  getCoupon(code: string): Promise<Coupon | null>;
+  saveCoupon(coupon: Omit<Coupon, 'createdAt'>): Promise<void>;
+  /** Assinaturas que usaram o cupom (fora checkout aberto/abandonado); com `referenceId`, só as dela. */
+  couponUses(code: string, referenceId?: string): Promise<number>;
+  listOverrides(referenceId: string): Promise<Override[]>;
+  setOverride(o: Omit<Override, 'createdAt'>): Promise<void>;
+  deleteOverride(referenceId: string, feature: string): Promise<void>;
+  listSubscriptions(filter: SubscriptionFilter): Promise<Subscription[]>;
+};
+
+export type Action = 'upgrade-subscription' | 'list-subscription' | 'cancel-subscription' | 'billing-portal';
+
+export type Hooks = {
+  onSubscriptionComplete?(ctx: { subscription: Subscription; plan: Plan }): Promise<void> | void;
+  onSubscriptionUpdate?(ctx: { subscription: Subscription; event: BillingEvent }): Promise<void> | void;
+  onSubscriptionCancel?(ctx: { subscription: Subscription; byUser: boolean }): Promise<void> | void;
+  onPaymentFailed?(ctx: { subscription: Subscription; attempt: number | null }): Promise<void> | void;
+  onTrialStart?(ctx: { subscription: Subscription }): Promise<void> | void;
+  /** Troca de plano concluída: `replaced` são as assinaturas antigas encerradas (já canceladas no gateway). */
+  onPlanChange?(ctx: { subscription: Subscription; replaced: Subscription[] }): Promise<void> | void;
+  /** Todo evento recebido, inclusive os que o core ignora. */
+  onEvent?(ctx: { name: string; payload: unknown }): Promise<void> | void;
+};
+
+export class BillingError extends Error {
+  code: string;
+  status: number;
+  constructor(code: string, status = 400, message = code) {
+    super(message);
+    this.code = code;
+    this.status = status;
+  }
+}
+
+export class WebhookError extends BillingError {}

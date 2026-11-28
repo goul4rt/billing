@@ -1,0 +1,130 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createBilling, addInterval, hasAccess } from './core.ts';
+import { fakeProvider, memoryStore } from './memory.ts';
+import type { BillingEvent, Plan } from './types.ts';
+
+const PLANOS: Plan[] = [{ name: 'mensal', title: 'Mensal', price: { amount: 2990, interval: 'month' }, limits: { simulados: 99 }, freeTrial: { days: 7 } }];
+const user = { id: 'u1', email: 'a@b.c' };
+const URLS = { successUrl: 'https://app.test/ok', cancelUrl: 'https://app.test/conta' };
+
+function montar(agora = new Date('2026-01-31T12:00:00Z')) {
+  let t = agora;
+  const store = memoryStore();
+  const provider = fakeProvider();
+  const billing = createBilling({ provider, store, plans: PLANOS, trustedOrigins: ['https://app.test'], now: () => t });
+  let n = 0;
+  const enviar = (event: BillingEvent, id = `evt_${++n}`) => billing.handleWebhook({ rawBody: JSON.stringify({ id, event }), headers: {}, query: {} });
+  return { billing, store, provider, enviar, avancar: (d: Date) => (t = d) };
+}
+
+test('addInterval não pula mês curto', () => {
+  assert.equal(addInterval(new Date('2026-01-31T12:00:00Z'), 'month').toISOString(), '2026-02-28T12:00:00.000Z');
+  assert.equal(addInterval(new Date('2028-01-31T12:00:00Z'), 'month').toISOString(), '2028-02-29T12:00:00.000Z');
+  assert.equal(addInterval(new Date('2026-03-10T00:00:00Z'), 'year').toISOString(), '2027-03-10T00:00:00.000Z');
+});
+
+test('ciclo completo: checkout, ativação, renovação, cancelamento com acesso até o fim', async () => {
+  const { billing, store, provider, enviar, avancar } = montar();
+  const { subscriptionId, url } = await billing.upgrade({ user, plan: 'mensal', ...URLS });
+  assert.match(url, /^https:\/\/app\.test\/ok#fake-/);
+  assert.equal((await billing.access('u1')).active, false, 'checkout aberto não dá acesso');
+
+  const s0 = await store.byId(subscriptionId);
+  await enviar({ type: 'subscription.activated', providerSubscriptionId: 'sub_1', providerCheckoutId: s0!.providerCheckoutId, providerCustomerId: 'cus_u1', externalId: subscriptionId, at: new Date('2026-01-31T12:00:00Z'), trialEnd: null });
+  let a = await billing.access('u1');
+  assert.equal(a.active, true);
+  assert.deepEqual(a.limits, { simulados: 99 });
+  assert.equal(a.subscription!.periodEnd!.toISOString(), '2026-02-28T12:00:00.000Z');
+
+  // renovação: conta a partir do fim do período, não da data do pagamento
+  await enviar({ type: 'subscription.renewed', providerSubscriptionId: 'sub_1', at: new Date('2026-02-28T11:00:00Z') });
+  a = await billing.access('u1');
+  assert.equal(a.subscription!.periodEnd!.toISOString(), '2026-03-28T12:00:00.000Z');
+
+  await assert.rejects(billing.upgrade({ user, plan: 'mensal', ...URLS }), { code: 'already_subscribed' });
+
+  avancar(new Date('2026-03-01T00:00:00Z'));
+  await billing.cancel({ user });
+  assert.ok(provider.calls.includes('cancel:sub_1'), 'para de cobrar no gateway');
+  assert.equal((await billing.access('u1')).active, true, 'acesso continua até o fim do pago');
+  // o gateway confirma o cancelamento: continua valendo até o fim
+  await enviar({ type: 'subscription.canceled', providerSubscriptionId: 'sub_1', at: new Date('2026-03-01T00:00:01Z'), exhausted: false });
+  assert.equal((await billing.access('u1')).active, true);
+  avancar(new Date('2026-03-28T12:00:01Z'));
+  assert.equal((await billing.access('u1')).active, false);
+});
+
+test('webhook repetido é no-op', async () => {
+  const { billing, store, enviar } = montar();
+  const { subscriptionId } = await billing.upgrade({ user, plan: 'mensal', ...URLS });
+  const ev: BillingEvent = { type: 'subscription.activated', providerSubscriptionId: 'sub_1', providerCheckoutId: null, providerCustomerId: null, externalId: subscriptionId, at: new Date('2026-01-31T12:00:00Z'), trialEnd: null };
+  assert.equal((await enviar(ev, 'evt_x')).duplicate, false);
+  await enviar({ type: 'subscription.renewed', providerSubscriptionId: 'sub_1', at: new Date('2026-02-28T12:00:00Z') }, 'evt_r');
+  const depois = (await store.byId(subscriptionId))!.periodEnd!.getTime();
+  assert.equal((await enviar({ type: 'subscription.renewed', providerSubscriptionId: 'sub_1', at: new Date('2026-02-28T12:00:00Z') }, 'evt_r')).duplicate, true);
+  assert.equal((await store.byId(subscriptionId))!.periodEnd!.getTime(), depois, 'retentativa não empurra o período de novo');
+});
+
+test('teste grátis só uma vez por pessoa', async () => {
+  const { billing, store, enviar, avancar } = montar();
+  const r1 = await billing.upgrade({ user, plan: 'mensal', ...URLS });
+  await enviar({ type: 'subscription.activated', providerSubscriptionId: 'sub_t', providerCheckoutId: null, providerCustomerId: null, externalId: r1.subscriptionId, at: new Date('2026-01-31T12:00:00Z'), trialEnd: new Date('2026-02-07T12:00:00Z') });
+  const a = await billing.access('u1');
+  assert.equal(a.subscription!.status, 'trialing');
+  assert.equal(a.subscription!.periodEnd!.toISOString(), '2026-02-07T12:00:00.000Z');
+  await enviar({ type: 'subscription.canceled', providerSubscriptionId: 'sub_t', at: new Date('2026-02-01T12:00:00Z'), exhausted: false });
+  avancar(new Date('2026-02-08T00:00:00Z'));
+  assert.equal((await billing.access('u1')).active, false);
+  const precos: string[] = [];
+  const original = billing.provider.ensurePrice;
+  billing.provider.ensurePrice = async (...args) => { const id = await original(...args); precos.push(id); return id; };
+  await billing.upgrade({ user, plan: 'mensal', ...URLS });
+  assert.deepEqual(precos, ['price_mensal_month_2990'], 'segunda vez vai para o preço sem teste');
+});
+
+test('falha de cobrança mantém acesso; esgotar retentativas corta na hora', async () => {
+  const { billing, enviar } = montar();
+  const { subscriptionId } = await billing.upgrade({ user, plan: 'mensal', ...URLS });
+  await enviar({ type: 'subscription.activated', providerSubscriptionId: 'sub_1', providerCheckoutId: null, providerCustomerId: null, externalId: subscriptionId, at: new Date('2026-01-01T12:00:00Z'), trialEnd: null });
+  await enviar({ type: 'subscription.payment_failed', providerSubscriptionId: 'sub_1', attempt: 1 });
+  let a = await billing.access('u1');
+  assert.equal(a.active, true);
+  assert.equal(a.subscription!.status, 'past_due');
+  await enviar({ type: 'subscription.canceled', providerSubscriptionId: 'sub_1', at: new Date('2026-01-31T11:00:00Z'), exhausted: true });
+  a = await billing.access('u1');
+  assert.equal(a.active, false);
+});
+
+test('estorno corta o acesso e cancela no gateway', async () => {
+  const { billing, store, provider, enviar } = montar();
+  const { subscriptionId } = await billing.upgrade({ user, plan: 'mensal', ...URLS });
+  const chk = (await store.byId(subscriptionId))!.providerCheckoutId!;
+  await enviar({ type: 'subscription.activated', providerSubscriptionId: 'sub_1', providerCheckoutId: chk, providerCustomerId: null, externalId: null, at: new Date('2026-01-31T12:00:00Z'), trialEnd: null });
+  assert.equal((await billing.access('u1')).active, true);
+  await enviar({ type: 'payment.reversed', providerCheckoutId: chk, at: new Date('2026-01-31T12:00:00Z'), reason: 'refund' });
+  assert.equal((await billing.access('u1')).active, false);
+  assert.ok(provider.calls.includes('cancel:sub_1'));
+});
+
+test('segurança: URL de volta de outra origem e referência alheia', async () => {
+  const { billing } = montar();
+  await assert.rejects(billing.upgrade({ user, plan: 'mensal', successUrl: 'https://evil.test/x', cancelUrl: URLS.cancelUrl }), { code: 'untrusted_success_url' });
+  await assert.rejects(billing.upgrade({ user, referenceId: 'org_9', plan: 'mensal', ...URLS }), { code: 'unauthorized_reference' });
+  await assert.rejects(billing.upgrade({ user, plan: 'nao-existe', ...URLS }), { code: 'plan_not_found' });
+});
+
+test('conta apagada: cancelAll para tudo no gateway', async () => {
+  const { billing, provider, enviar } = montar();
+  const { subscriptionId } = await billing.upgrade({ user, plan: 'mensal', ...URLS });
+  await enviar({ type: 'subscription.activated', providerSubscriptionId: 'sub_1', providerCheckoutId: null, providerCustomerId: null, externalId: subscriptionId, at: new Date('2026-01-31T12:00:00Z'), trialEnd: null });
+  assert.deepEqual(await billing.cancelAll('u1'), { failed: [] });
+  assert.ok(provider.calls.includes('cancel:sub_1'));
+  assert.equal((await billing.access('u1')).active, false);
+});
+
+test('hasAccess: incompleta nunca dá acesso', () => {
+  const base = { id: 'x', referenceId: 'u', plan: 'mensal', annual: false, provider: 'fake', providerCustomerId: null, providerSubscriptionId: null, providerCheckoutId: null, periodStart: null, periodEnd: new Date('2099-01-01'), cancelAtPeriodEnd: false, canceledAt: null, endedAt: null, trialStart: null, trialEnd: null, amount: null, interval: null, coupon: null, createdAt: new Date(), updatedAt: new Date() };
+  assert.equal(hasAccess({ ...base, status: 'incomplete' }, new Date()), false);
+  assert.equal(hasAccess({ ...base, status: 'canceled' }, new Date()), true);
+});
