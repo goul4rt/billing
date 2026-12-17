@@ -111,6 +111,32 @@ export function stripe(o: StripeOptions): Provider {
   const ns = o.namespace ?? '';
   const precos = new Map<string, string>();
 
+  /**
+   * O portal padrão da conta pode oferecer "suspender" ou "trocar de plano", que este pacote não traduz (quem
+   * suspende ficaria com acesso sem pagar). Usamos uma configuração própria, criada uma vez por namespace:
+   * cancelar no fim do período, trocar a forma de pagamento e ver faturas. Nada além.
+   */
+  let portalCfg: Promise<string> | null = null;
+  function configuracaoDoPortal(): Promise<string> {
+    portalCfg ??= (async () => {
+      const lista = await api<{ data: Array<{ id: string; active: boolean; metadata?: Record<string, string> }> }>('GET', '/v1/billing_portal/configurations?active=true&limit=100');
+      const minha = lista.data.find((c) => c.active && c.metadata?.billing_ns === ns && c.metadata?.billing_portal === 'v1');
+      if (minha) return minha.id;
+      const nova = await api<{ id: string }>('POST', '/v1/billing_portal/configurations', {
+        features: {
+          subscription_cancel: { enabled: true, mode: 'at_period_end', cancellation_reason: { enabled: true, options: ['too_expensive', 'missing_features', 'switched_service', 'unused', 'other'] } },
+          payment_method_update: { enabled: true },
+          invoice_history: { enabled: true },
+          subscription_update: { enabled: false },
+          customer_update: { enabled: false },
+        },
+        metadata: { billing_ns: ns, billing_portal: 'v1' },
+      }, { idempotente: true });
+      return nova.id;
+    })().catch((e) => { portalCfg = null; throw e; });
+    return portalCfg;
+  }
+
   async function api<T = any>(metodo: 'GET' | 'POST' | 'DELETE', caminho: string, corpo?: Record<string, unknown>, opts: { idempotente?: boolean; opcional?: boolean } = {}): Promise<T> {
     const form = corpo ? encodeForm(corpo) : '';
     const url = BASE + caminho + (metodo === 'GET' && form ? `?${form}` : '');
@@ -217,7 +243,7 @@ export function stripe(o: StripeOptions): Provider {
     },
 
     async portal(i) {
-      const r = await api<{ url: string }>('POST', '/v1/billing_portal/sessions', { customer: i.customerId, return_url: i.returnUrl });
+      const r = await api<{ url: string }>('POST', '/v1/billing_portal/sessions', { customer: i.customerId, return_url: i.returnUrl, configuration: await configuracaoDoPortal() });
       return { url: r.url };
     },
 

@@ -266,3 +266,24 @@ test('core: cancelar pede fim do período ao gateway; estorno achado pela assina
   assert.equal((await billing.entitlements('u1')).active, false, 'estorno corta na hora');
   assert.ok(calls.includes('cancel:sub_1:ja'));
 });
+
+test('portal usa configuração própria (cancelar no fim do período, trocar cartão, faturas; sem suspender nem trocar plano), criada uma vez e reaproveitada', async () => {
+  let criadas = 0;
+  const { p, chamadas } = adaptador({
+    'GET /v1/billing_portal/configurations': () => ({ data: criadas ? [{ id: 'bpc_1', active: true, metadata: { billing_ns: 'delfus', billing_portal: 'v1' } }] : [{ id: 'bpc_outra', active: true, metadata: {} }] }),
+    'POST /v1/billing_portal/configurations': () => (criadas++, { id: 'bpc_1' }),
+    'POST /v1/billing_portal/sessions': () => ({ url: 'https://portal' }),
+  });
+  assert.equal((await p.portal({ customerId: 'cus_1', checkoutId: 'cs_1', returnUrl: 'https://x' })).url, 'https://portal');
+  const cfg = chamadas.find((c) => c.method === 'POST' && c.path === '/v1/billing_portal/configurations')!.body;
+  assert.equal(cfg.get('features[subscription_cancel][enabled]'), 'true');
+  assert.equal(cfg.get('features[subscription_cancel][mode]'), 'at_period_end');
+  assert.equal(cfg.get('features[payment_method_update][enabled]'), 'true');
+  assert.equal(cfg.get('features[invoice_history][enabled]'), 'true');
+  assert.equal(cfg.get('features[subscription_update][enabled]'), 'false');
+  assert.equal(cfg.get('metadata[billing_ns]'), 'delfus');
+  const sessao = chamadas.find((c) => c.path === '/v1/billing_portal/sessions')!.body;
+  assert.equal(sessao.get('configuration'), 'bpc_1');
+  await p.portal({ customerId: 'cus_1', checkoutId: 'cs_1', returnUrl: 'https://x' });
+  assert.equal(criadas, 1, 'a segunda sessão reaproveita a configuração');
+});
