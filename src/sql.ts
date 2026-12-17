@@ -54,6 +54,7 @@ const COLUNAS: Record<keyof Omit<Subscription, 'createdAt' | 'updatedAt'>, [stri
   amount: ['amount', 'int'],
   interval: ['"interval"', 'text'],
   coupon: ['coupon', 'text'],
+  buyerId: ['buyer_id', 'text'],
 };
 
 const assinatura = (r: any): Subscription => ({
@@ -76,6 +77,7 @@ const assinatura = (r: any): Subscription => ({
   amount: r.amount ?? null,
   interval: (r.interval as Interval | null) ?? null,
   coupon: r.coupon ?? null,
+  buyerId: r.buyer_id ?? null,
   createdAt: data(r.created_at)!,
   updatedAt: data(r.updated_at)!,
 });

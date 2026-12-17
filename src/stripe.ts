@@ -59,7 +59,12 @@ export function translateStripeEvent(type: string, o: any, previous: any, at: Da
   switch (type) {
     case 'customer.subscription.created':
     case 'customer.subscription.updated': {
-      if (!o?.id || !COM_ACESSO.has(o.status)) return { type: 'ignored' };
+      if (!o?.id) return { type: 'ignored' };
+      // cancelar ou desfazer pelo portal: a Stripe marca cancel_at_period_end ou uma data em cancel_at
+      if (type === 'customer.subscription.updated' && previous && ('cancel_at_period_end' in previous || 'cancel_at' in previous) && previous.status === undefined) {
+        return { type: 'subscription.cancel_scheduled', providerSubscriptionId: o.id, cancelAtPeriodEnd: o.cancel_at_period_end === true || o.cancel_at != null, at };
+      }
+      if (!COM_ACESSO.has(o.status)) return { type: 'ignored' };
       // updated só ativa na saída de incomplete (pagamento assíncrono). trialing -> active é renovação (invoice.paid).
       if (type === 'customer.subscription.updated' && previous?.status !== 'incomplete') return { type: 'ignored' };
       return {

@@ -136,7 +136,7 @@ test('plano interno ou arquivado não vende', async () => {
 });
 
 test('cortesia sem fim e accessSql cobre as concedidas', () => {
-  const base = { id: 'x', referenceId: 'u', plan: 'p', annual: false, providerCustomerId: null, providerSubscriptionId: null, providerCheckoutId: null, periodStart: null, cancelAtPeriodEnd: false, canceledAt: null, endedAt: null, trialStart: null, trialEnd: null, amount: 0, interval: null, coupon: null, createdAt: new Date(), updatedAt: new Date() };
+  const base = { id: 'x', referenceId: 'u', plan: 'p', annual: false, providerCustomerId: null, providerSubscriptionId: null, providerCheckoutId: null, periodStart: null, cancelAtPeriodEnd: false, canceledAt: null, endedAt: null, trialStart: null, trialEnd: null, amount: 0, interval: null, coupon: null, buyerId: null, createdAt: new Date(), updatedAt: new Date() };
   const t = new Date('2026-01-01');
   assert.equal(hasAccess({ ...base, status: 'active', provider: 'courtesy', periodEnd: null }, t), true);
   assert.equal(hasAccess({ ...base, status: 'trialing', provider: 'trial', periodEnd: new Date('2025-12-31') }, t), false);

@@ -136,7 +136,46 @@ test('conta apagada: cancelAll para tudo no gateway', async () => {
 });
 
 test('hasAccess: incompleta nunca dá acesso', () => {
-  const base = { id: 'x', referenceId: 'u', plan: 'mensal', annual: false, provider: 'fake', providerCustomerId: null, providerSubscriptionId: null, providerCheckoutId: null, periodStart: null, periodEnd: new Date('2099-01-01'), cancelAtPeriodEnd: false, canceledAt: null, endedAt: null, trialStart: null, trialEnd: null, amount: null, interval: null, coupon: null, createdAt: new Date(), updatedAt: new Date() };
+  const base = { id: 'x', referenceId: 'u', plan: 'mensal', annual: false, provider: 'fake', providerCustomerId: null, providerSubscriptionId: null, providerCheckoutId: null, periodStart: null, periodEnd: new Date('2099-01-01'), cancelAtPeriodEnd: false, canceledAt: null, endedAt: null, trialStart: null, trialEnd: null, amount: null, interval: null, coupon: null, buyerId: null, createdAt: new Date(), updatedAt: new Date() };
   assert.equal(hasAccess({ ...base, status: 'incomplete' }, new Date()), false);
   assert.equal(hasAccess({ ...base, status: 'canceled' }, new Date()), true);
+});
+
+test('a assinatura é de quem pagou: outro admin do mesmo servidor não abre o portal nem cancela, e não herda o cliente', async () => {
+  const store = memoryStore();
+  const customers: string[] = [];
+  const provider = { ...fakeProvider(), ensureCustomer: async (c: { referenceId: string; email: string }) => (customers.push(c.email), `cus_${customers.length}`) };
+  const t = new Date('2026-01-31T12:00:00Z');
+  const billing = createBilling({ provider, store, plans: PLANOS, trustedOrigins: ['https://app.test'], now: () => t, authorizeReference: () => true });
+  const dono = { id: 'dono', email: 'dono@x.y' };
+  const mod = { id: 'mod', email: 'mod@x.y' };
+  const { subscriptionId } = await billing.upgrade({ user: dono, referenceId: 'g1', plan: 'mensal', ...URLS });
+  const s0 = await store.byId(subscriptionId);
+  assert.equal(s0!.buyerId, 'dono');
+  await billing.handleWebhook({ rawBody: JSON.stringify({ id: 'e1', event: { type: 'subscription.activated', providerSubscriptionId: 'sub_1', providerCheckoutId: s0!.providerCheckoutId, providerCustomerId: s0!.providerCustomerId, externalId: subscriptionId, at: t, trialEnd: null } }), headers: {}, query: {} });
+
+  await assert.rejects(billing.portal({ user: mod, referenceId: 'g1', returnUrl: 'https://app.test/x' }), { code: 'not_the_buyer', status: 403 });
+  await assert.rejects(billing.cancel({ user: mod, referenceId: 'g1' }), { code: 'not_the_buyer', status: 403 });
+  assert.equal((await billing.portal({ user: dono, referenceId: 'g1', returnUrl: 'https://app.test/x' })).url, 'https://fake.portal/');
+
+  // depois que a do dono acaba, outro admin assina com cliente próprio (não vê o cartão nem o e-mail do dono)
+  await billing.admin.endSubscription(subscriptionId);
+  await billing.upgrade({ user: mod, referenceId: 'g1', plan: 'mensal', ...URLS });
+  assert.deepEqual(customers, ['dono@x.y', 'mod@x.y']);
+});
+
+test('cancelamento agendado pelo portal do gateway aparece; desfazer volta a renovar', async () => {
+  const { billing, store, enviar } = montar();
+  const { subscriptionId } = await billing.upgrade({ user, plan: 'mensal', ...URLS });
+  const s0 = await store.byId(subscriptionId);
+  await enviar({ type: 'subscription.activated', providerSubscriptionId: 'sub_p', providerCheckoutId: s0!.providerCheckoutId, providerCustomerId: 'cus_u1', externalId: subscriptionId, at: new Date('2026-01-31T12:00:00Z'), trialEnd: null });
+  await enviar({ type: 'subscription.cancel_scheduled', providerSubscriptionId: 'sub_p', cancelAtPeriodEnd: true, at: new Date('2026-02-02T00:00:00Z') } as never);
+  let s = (await billing.access('u1')).subscription!;
+  assert.equal(s.cancelAtPeriodEnd, true);
+  assert.equal(s.endedAt!.toISOString(), s.periodEnd!.toISOString());
+  assert.equal((await billing.access('u1')).active, true, 'pagou, usa até o fim');
+  await enviar({ type: 'subscription.cancel_scheduled', providerSubscriptionId: 'sub_p', cancelAtPeriodEnd: false, at: new Date('2026-02-03T00:00:00Z') } as never);
+  s = (await billing.access('u1')).subscription!;
+  assert.equal(s.cancelAtPeriodEnd, false);
+  assert.equal(s.endedAt, null);
 });

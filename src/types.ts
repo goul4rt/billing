@@ -79,6 +79,8 @@ export type Subscription = {
   amount: number | null;
   interval: Interval | null;
   coupon: string | null;
+  /** Quem pagou (`User.id`). Só essa pessoa abre o portal e cancela; o cliente do gateway é dela. Nulo nas concedidas. */
+  buyerId: string | null;
   createdAt: Date;
   updatedAt: Date;
 };
@@ -118,6 +120,8 @@ export type BillingEvent =
   | { type: 'subscription.activated'; providerSubscriptionId: string; providerCheckoutId: string | null; providerCustomerId: string | null; externalId: string | null; at: Date; trialEnd: Date | null }
   /** `periodEnd`: fim do período que o gateway acabou de cobrar, quando ele diz (Stripe). Sem ele, o core soma o intervalo. */
   | { type: 'subscription.renewed'; providerSubscriptionId: string; at: Date; periodEnd?: Date | null }
+  /** Cancelamento no fim do período marcado (ou desfeito) fora do app, ex.: portal do gateway. */
+  | { type: 'subscription.cancel_scheduled'; providerSubscriptionId: string; cancelAtPeriodEnd: boolean; at: Date }
   | { type: 'subscription.payment_failed'; providerSubscriptionId: string; attempt: number | null }
   /** `exhausted`: o gateway desistiu de cobrar (fim das retentativas); acesso termina já. */
   | { type: 'subscription.canceled'; providerSubscriptionId: string; at: Date; exhausted: boolean }

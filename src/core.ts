@@ -234,6 +234,15 @@ export function createBilling(o: BillingOptions) {
       const base = s.periodEnd && s.periodEnd > ev.at ? s.periodEnd : ev.at;
       return { antes: s, s: await store.update(s.id, { status: 'active', periodStart: base, periodEnd: addInterval(base, await intervalo(s)) }) };
     }
+    if (ev.type === 'subscription.cancel_scheduled') {
+      if (s.status === 'canceled' || s.cancelAtPeriodEnd === ev.cancelAtPeriodEnd) return null;
+      return {
+        antes: s,
+        s: await store.update(s.id, ev.cancelAtPeriodEnd
+          ? { cancelAtPeriodEnd: true, canceledAt: s.canceledAt ?? ev.at, endedAt: s.periodEnd ?? ev.at }
+          : { cancelAtPeriodEnd: false, canceledAt: null, endedAt: null }),
+      };
+    }
     if (ev.type === 'subscription.payment_failed') {
       if (s.status === 'canceled') return null;
       return { antes: s, s: await store.update(s.id, { status: 'past_due' }) };
@@ -381,14 +390,15 @@ export function createBilling(o: BillingOptions) {
         for (const s of todas) if (s.status === 'incomplete') await store.update(s.id, { status: 'incomplete_expired' });
 
         const priceId = await o.provider.ensurePrice(pl, price, Boolean(input.annual), trialDays);
-        const customerId = todas.find((s) => s.provider === o.provider.id && s.providerCustomerId)?.providerCustomerId
+        // o cliente do gateway é de quem paga: outro admin da mesma referência não herda e-mail, cartão nem faturas
+        const customerId = todas.find((s) => s.provider === o.provider.id && s.providerCustomerId && s.buyerId === input.user.id)?.providerCustomerId
           ?? (await o.provider.ensureCustomer({ referenceId: ref, email: input.user.email, name: input.user.name, taxId: input.user.taxId, cellphone: input.user.cellphone }));
         const id = randomUUID();
         await store.insert({
           id, referenceId: ref, plan: pl.name, annual: Boolean(input.annual), status: 'incomplete', provider: o.provider.id,
           providerCustomerId: customerId, providerSubscriptionId: null, providerCheckoutId: null,
           periodStart: null, periodEnd: null, cancelAtPeriodEnd: false, canceledAt: null, endedAt: null, trialStart: null, trialEnd: null,
-          amount: price.amount, interval: price.interval, coupon: coupon?.code ?? null,
+          amount: price.amount, interval: price.interval, coupon: coupon?.code ?? null, buyerId: input.user.id,
         });
         const c = await o.provider.createCheckout({ subscriptionId: id, referenceId: ref, priceId, customerId, trialDays, successUrl, cancelUrl });
         await store.update(id, { providerCheckoutId: c.checkoutId });
@@ -411,6 +421,7 @@ export function createBilling(o: BillingOptions) {
       const t = now();
       const s = (await o.store.list(ref)).find((x) => hasAccess(x, t) && x.provider === o.provider.id);
       if (!s || s.cancelAtPeriodEnd) throw new BillingError('no_active_subscription', 404);
+      if (s.buyerId && s.buyerId !== input.user.id) throw new BillingError('not_the_buyer', 403);
       if (s.providerSubscriptionId) await o.provider.cancel(s.providerSubscriptionId, { atPeriodEnd: true });
       const r = await o.store.update(s.id, { cancelAtPeriodEnd: true, canceledAt: t, endedAt: s.periodEnd ?? t });
       await o.hooks?.onSubscriptionCancel?.({ subscription: r, byUser: true });
@@ -420,8 +431,10 @@ export function createBilling(o: BillingOptions) {
     async portal(input: { user: User; referenceId?: string; returnUrl: string }) {
       const ref = await autorizar(input.user, input.referenceId, 'billing-portal');
       if (!o.provider.capabilities.portal) throw new BillingError('portal_unavailable', 501);
-      const s = (await o.store.list(ref)).find((x) => x.provider === o.provider.id && x.providerCustomerId && x.providerCheckoutId && x.status !== 'incomplete' && x.status !== 'incomplete_expired');
-      if (!s) throw new BillingError('no_subscription', 404);
+      const pagas = (await o.store.list(ref)).filter((x) => x.provider === o.provider.id && x.providerCustomerId && x.providerCheckoutId && x.status !== 'incomplete' && x.status !== 'incomplete_expired');
+      // o portal mostra e-mail, faturas e cartão de quem pagou: só para essa pessoa
+      const s = pagas.find((x) => !x.buyerId || x.buyerId === input.user.id);
+      if (!s) throw new BillingError(pagas.length ? 'not_the_buyer' : 'no_subscription', pagas.length ? 403 : 404);
       return o.provider.portal({ customerId: s.providerCustomerId!, checkoutId: s.providerCheckoutId!, returnUrl: url(input.returnUrl, 'return_url') });
     },
 
@@ -441,7 +454,7 @@ export function createBilling(o: BillingOptions) {
           providerCustomerId: null, providerSubscriptionId: null, providerCheckoutId: null,
           periodStart: t, periodEnd: input.until, cancelAtPeriodEnd: false, canceledAt: null, endedAt: null,
           trialStart: input.kind === 'trial' ? t : null, trialEnd: input.kind === 'trial' ? input.until : null,
-          amount: 0, interval: null, coupon: null,
+          amount: 0, interval: null, coupon: null, buyerId: null,
         });
       });
     },

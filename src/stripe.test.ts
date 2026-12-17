@@ -89,7 +89,16 @@ test('boleto/Pix pago depois: updated de incomplete para active ativa; trialing 
   assert.equal(ev.type, 'subscription.activated');
   assert.equal(ev.type === 'subscription.activated' && ev.at.getTime(), AGORA.getTime(), 'o acesso conta de quando pagou, não de quando abriu o checkout');
   assert.equal(translateStripeEvent('customer.subscription.updated', sub, { status: 'trialing' }, AGORA).type, 'ignored');
-  assert.equal(translateStripeEvent('customer.subscription.updated', sub, { cancel_at_period_end: false }, AGORA).type, 'ignored');
+});
+
+test('cancelar ou desfazer pelo portal (cancel_at_period_end ou cancel_at) vira cancelamento agendado', () => {
+  const sub = { id: 'sub_2', customer: 'cus_1', status: 'active', cancel_at_period_end: true, cancel_at: null, metadata: {} };
+  assert.deepEqual(translateStripeEvent('customer.subscription.updated', sub, { cancel_at_period_end: false }, AGORA), { type: 'subscription.cancel_scheduled', providerSubscriptionId: 'sub_2', cancelAtPeriodEnd: true, at: AGORA });
+  const porData = translateStripeEvent('customer.subscription.updated', { ...sub, cancel_at_period_end: false, cancel_at: 1800000000 }, { cancel_at: null }, AGORA);
+  assert.equal(porData.type === 'subscription.cancel_scheduled' && porData.cancelAtPeriodEnd, true);
+  const desfeito = translateStripeEvent('customer.subscription.updated', { ...sub, cancel_at_period_end: false }, { cancel_at_period_end: true }, AGORA);
+  assert.equal(desfeito.type === 'subscription.cancel_scheduled' && desfeito.cancelAtPeriodEnd, false);
+  assert.equal(translateStripeEvent('customer.subscription.updated', sub, { default_payment_method: 'pm_1' }, AGORA).type, 'ignored', 'trocar cartão não mexe no cancelamento');
 });
 
 test('fatura de ciclo paga renova até o fim do período que a Stripe cobrou; a primeira fatura não', () => {

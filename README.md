@@ -16,7 +16,7 @@ Sem registry: dependência git com tag. O pacote é TypeScript cru (Node ≥ 22.
 "@ogoulart/billing": "github:goul4rt/billing#v0.3.0"
 ```
 
-Banco: `src/schema.sql` (esquema completo) ou, vindo da 0.1, `src/migrations/0002_catalog.sql`.
+Banco: `src/schema.sql` (esquema completo) ou as migrações em ordem: vindo da 0.1, `src/migrations/0002_catalog.sql`; vindo da 0.2, `src/migrations/0003_buyer.sql`.
 
 ## Uso
 
@@ -64,6 +64,7 @@ Planos fixos no código continuam valendo (`plans: [...]` em vez do catálogo).
 
 ## Regras que o core garante
 
+- **A assinatura é de quem pagou** (`buyerId`). Só essa pessoa abre o portal e cancela; outro membro da mesma referência recebe 403 `not_the_buyer` e, se assinar depois, ganha um cliente próprio no gateway (não vê e-mail, cartão nem faturas de quem pagou antes). O admin encerra qualquer uma por `admin.endSubscription`.
 - **Uma assinatura paga por referência.** `upgrade` trava a referência (`pg_advisory_xact_lock`): duas abas clicando juntas não abrem dois checkouts válidos.
 - **Acesso = pago até `periodEnd`.** Cancelar não corta o acesso: para a cobrança no gateway e mantém até o fim do período (ou do teste). Estorno, chargeback perdido ou fim das retentativas cortam na hora.
 - **`past_due` mantém acesso** enquanto o gateway tenta cobrar de novo.
@@ -104,7 +105,7 @@ Como o adaptador decide:
 - **Ativação** vem da assinatura (`customer.subscription.created` já ativa ou em teste, ou `updated` saindo de `incomplete`): com boleto e Pix o checkout termina antes do pagamento cair.
 - **Renovação** é `invoice.paid` com `billing_reason = subscription_cycle` (inclui a primeira cobrança depois do teste).
 - **Estorno total e contestação perdida** cortam o acesso: o adaptador acha a assinatura pelo PaymentIntent → `invoice_payments` → `invoice.parent.subscription_details`. Reembolso parcial e contestação aberta não cortam.
-- **Cancelar pela pessoa** vira `cancel_at_period_end`; troca de plano e estorno encerram na hora.
+- **Cancelar pela pessoa** vira `cancel_at_period_end`; troca de plano e estorno encerram na hora. Cancelar ou desfazer pelo portal (`cancel_at_period_end` ou `cancel_at`) chega como `subscription.cancel_scheduled`.
 - O que fica em `billing.events` é um recibo: id e tipo do evento, id, tipo e status do objeto. E-mail, nome e endereço de quem paga ficam só na Stripe.
 - Preço: um Product por plano (`<namespace>_<plano>`) e um Price por valor e intervalo, achado pela `lookup_key`. Trimestre e semestre viram mês com `interval_count`. O teste grátis vai no Checkout (`trial_period_days`).
 
