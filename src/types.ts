@@ -120,8 +120,8 @@ export type BillingEvent =
   | { type: 'subscription.payment_failed'; providerSubscriptionId: string; attempt: number | null }
   /** `exhausted`: o gateway desistiu de cobrar (fim das retentativas); acesso termina já. */
   | { type: 'subscription.canceled'; providerSubscriptionId: string; at: Date; exhausted: boolean }
-  /** Estorno ou chargeback: acesso termina já. */
-  | { type: 'payment.reversed'; providerCheckoutId: string; at: Date; reason: 'refund' | 'dispute' }
+  /** Estorno ou chargeback: acesso termina já. O gateway diz o checkout (AbacatePay) ou a assinatura (Stripe). */
+  | { type: 'payment.reversed'; providerCheckoutId: string | null; providerSubscriptionId?: string | null; at: Date; reason: 'refund' | 'dispute' }
   | { type: 'ignored' };
 
 export type WebhookInput = { rawBody: string; headers: Record<string, string | string[] | undefined>; query: Record<string, string | undefined> };
@@ -140,16 +140,23 @@ export type Provider = {
   ensureCustomer(customer: Customer): Promise<string>;
   createCheckout(input: {
     subscriptionId: string;
+    /** Dono da assinatura (usuário, organização, servidor). */
+    referenceId: string;
     priceId: string;
     customerId: string;
+    /** Teste grátis do gateway, quando o core decidiu dar (um por referência). Quem põe o teste no produto ignora. */
+    trialDays: number | null;
     successUrl: string;
     cancelUrl: string;
   }): Promise<{ checkoutId: string; url: string }>;
-  /** Cancela no gateway: sem cobranças futuras. */
-  cancel(providerSubscriptionId: string): Promise<void>;
+  /**
+   * Cancela no gateway: sem cobranças futuras. `atPeriodEnd` (cancelamento pela pessoa): quem sabe, deixa a
+   * assinatura viva até o fim do período pago; sem ele (troca de plano, estorno), encerra já.
+   */
+  cancel(providerSubscriptionId: string, opts?: { atPeriodEnd?: boolean }): Promise<void>;
   portal(input: { customerId: string; checkoutId: string; returnUrl: string }): Promise<{ url: string }>;
-  /** Lança `WebhookError` se o segredo ou a assinatura não batem. */
-  parseWebhook(input: WebhookInput): ParsedWebhook;
+  /** Lança `WebhookError` se o segredo ou a assinatura não batem. Pode ir à API (ex.: achar a assinatura de um estorno). */
+  parseWebhook(input: WebhookInput): ParsedWebhook | Promise<ParsedWebhook>;
   /** Recupera o vínculo quando o evento chega sem o checkout (ex.: trial_started). */
   findSubscription?(providerSubscriptionId: string): Promise<{ checkoutId: string | null; externalId: string | null } | null>;
 };

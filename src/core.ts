@@ -175,7 +175,8 @@ export function createBilling(o: BillingOptions) {
     if (ev.type === 'ignored') return null;
 
     if (ev.type === 'payment.reversed') {
-      const s = await store.byProviderCheckout(p, ev.providerCheckoutId);
+      const s = (ev.providerCheckoutId ? await store.byProviderCheckout(p, ev.providerCheckoutId) : null)
+        ?? (ev.providerSubscriptionId ? await store.byProviderSubscription(p, ev.providerSubscriptionId) : null);
       if (!s) return null;
       return { antes: s, s: await store.update(s.id, { status: 'canceled', endedAt: ev.at, periodEnd: ev.at, canceledAt: s.canceledAt ?? ev.at }) };
     }
@@ -387,7 +388,7 @@ export function createBilling(o: BillingOptions) {
           periodStart: null, periodEnd: null, cancelAtPeriodEnd: false, canceledAt: null, endedAt: null, trialStart: null, trialEnd: null,
           amount: price.amount, interval: price.interval, coupon: coupon?.code ?? null,
         });
-        const c = await o.provider.createCheckout({ subscriptionId: id, priceId, customerId, successUrl, cancelUrl });
+        const c = await o.provider.createCheckout({ subscriptionId: id, referenceId: ref, priceId, customerId, trialDays, successUrl, cancelUrl });
         await store.update(id, { providerCheckoutId: c.checkoutId });
         log('billing.checkout', { referenceId: ref, plan: pl.name, subscriptionId: id, coupon: coupon?.code ?? null, change: troca });
         return { subscriptionId: id, url: c.url, change: troca };
@@ -408,7 +409,7 @@ export function createBilling(o: BillingOptions) {
       const t = now();
       const s = (await o.store.list(ref)).find((x) => hasAccess(x, t) && x.provider === o.provider.id);
       if (!s || s.cancelAtPeriodEnd) throw new BillingError('no_active_subscription', 404);
-      if (s.providerSubscriptionId) await o.provider.cancel(s.providerSubscriptionId);
+      if (s.providerSubscriptionId) await o.provider.cancel(s.providerSubscriptionId, { atPeriodEnd: true });
       const r = await o.store.update(s.id, { cancelAtPeriodEnd: true, canceledAt: t, endedAt: s.periodEnd ?? t });
       await o.hooks?.onSubscriptionCancel?.({ subscription: r, byUser: true });
       return r;
@@ -468,7 +469,7 @@ export function createBilling(o: BillingOptions) {
      * e a retentativa do gateway processa de novo; se já foi aplicado, a retentativa vira no-op.
      */
     async handleWebhook(input: WebhookInput) {
-      const w = o.provider.parseWebhook(input); // WebhookError -> 401 no adaptador HTTP
+      const w = await o.provider.parseWebhook(input); // WebhookError -> 401 no adaptador HTTP
       const r = await o.store.transaction(async (store) => {
         if (!(await store.recordEvent(o.provider.id, w.id, w.name, w.payload))) return 'duplicate' as const;
         return aplicar(store, w.event);
