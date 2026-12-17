@@ -73,10 +73,13 @@ export function translateStripeEvent(type: string, o: any, previous: any, at: Da
       };
     }
     case 'invoice.paid': {
-      // a primeira fatura (subscription_create) é a própria ativação; só o ciclo renova
+      // a primeira fatura (subscription_create) é a própria ativação. Renova o ciclo e a cobrança de quando o
+      // teste acaba antes da hora (portal, trial_end=now), que vem como subscription_update com valor.
       const sub = assinaturaDaFatura(o);
-      if (!sub || o.billing_reason !== 'subscription_cycle') return { type: 'ignored' };
-      return { type: 'subscription.renewed', providerSubscriptionId: sub, at: seg(o.status_transitions?.paid_at) ?? at };
+      const renova = o.billing_reason === 'subscription_cycle' || (o.billing_reason === 'subscription_update' && o.amount_paid > 0);
+      if (!sub || !renova) return { type: 'ignored' };
+      const fins = (o.lines?.data ?? []).map((l: any) => l?.period?.end).filter((x: unknown) => typeof x === 'number');
+      return { type: 'subscription.renewed', providerSubscriptionId: sub, at: seg(o.status_transitions?.paid_at) ?? at, periodEnd: fins.length ? seg(Math.max(...fins)) : null };
     }
     case 'invoice.payment_failed': {
       const sub = assinaturaDaFatura(o);

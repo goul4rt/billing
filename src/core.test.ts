@@ -55,6 +55,18 @@ test('ciclo completo: checkout, ativação, renovação, cancelamento com acesso
   assert.equal((await billing.access('u1')).active, false);
 });
 
+test('renovação com o fim do período dito pelo gateway usa a data dele (teste encerrado antes da hora)', async () => {
+  const { billing, store, enviar } = montar();
+  const { subscriptionId } = await billing.upgrade({ user, plan: 'mensal', ...URLS });
+  const s0 = await store.byId(subscriptionId);
+  await enviar({ type: 'subscription.activated', providerSubscriptionId: 'sub_t', providerCheckoutId: s0!.providerCheckoutId, providerCustomerId: 'cus_u1', externalId: subscriptionId, at: new Date('2026-01-31T12:00:00Z'), trialEnd: new Date('2026-02-07T12:00:00Z') });
+  assert.equal((await billing.access('u1')).subscription!.status, 'trialing');
+  await enviar({ type: 'subscription.renewed', providerSubscriptionId: 'sub_t', at: new Date('2026-02-01T09:00:00Z'), periodEnd: new Date('2026-03-01T09:00:00Z') });
+  const s = (await billing.access('u1')).subscription!;
+  assert.equal(s.status, 'active');
+  assert.equal(s.periodEnd!.toISOString(), '2026-03-01T09:00:00.000Z');
+});
+
 test('webhook repetido é no-op', async () => {
   const { billing, store, enviar } = montar();
   const { subscriptionId } = await billing.upgrade({ user, plan: 'mensal', ...URLS });

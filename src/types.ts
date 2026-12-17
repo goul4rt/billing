@@ -116,7 +116,8 @@ export type Customer = { referenceId: string; email: string; name?: string | nul
 /** Evento do gateway já traduzido. O adaptador só traduz; quem decide o estado é o core. */
 export type BillingEvent =
   | { type: 'subscription.activated'; providerSubscriptionId: string; providerCheckoutId: string | null; providerCustomerId: string | null; externalId: string | null; at: Date; trialEnd: Date | null }
-  | { type: 'subscription.renewed'; providerSubscriptionId: string; at: Date }
+  /** `periodEnd`: fim do período que o gateway acabou de cobrar, quando ele diz (Stripe). Sem ele, o core soma o intervalo. */
+  | { type: 'subscription.renewed'; providerSubscriptionId: string; at: Date; periodEnd?: Date | null }
   | { type: 'subscription.payment_failed'; providerSubscriptionId: string; attempt: number | null }
   /** `exhausted`: o gateway desistiu de cobrar (fim das retentativas); acesso termina já. */
   | { type: 'subscription.canceled'; providerSubscriptionId: string; at: Date; exhausted: boolean }

@@ -229,6 +229,8 @@ export function createBilling(o: BillingOptions) {
       // encerrada por troca de plano ou estorno e o gateway cobrou de novo: não reabre (o handler cancela outra vez)
       if (s.status === 'canceled' && s.endedAt && s.endedAt <= ev.at) return { antes: s, s };
       // renova a partir do fim do período pago (ou de agora, se a cobrança atrasou além dele)
+      // (a data do gateway vale mais: o teste encerrado antes da hora começa o período no dia da cobrança)
+      if (ev.periodEnd) return { antes: s, s: await store.update(s.id, { status: 'active', periodStart: ev.at, periodEnd: ev.periodEnd }) };
       const base = s.periodEnd && s.periodEnd > ev.at ? s.periodEnd : ev.at;
       return { antes: s, s: await store.update(s.id, { status: 'active', periodStart: base, periodEnd: addInterval(base, await intervalo(s)) }) };
     }

@@ -80,11 +80,19 @@ test('boleto/Pix pago depois: updated de incomplete para active ativa; trialing 
   assert.equal(translateStripeEvent('customer.subscription.updated', sub, { cancel_at_period_end: false }, AGORA).type, 'ignored');
 });
 
-test('fatura de ciclo paga renova; a primeira fatura não', () => {
-  const inv = { id: 'in_1', billing_reason: 'subscription_cycle', status_transitions: { paid_at: 1800000000 }, parent: { type: 'subscription_details', subscription_details: { subscription: 'sub_1' } } };
-  assert.deepEqual(translateStripeEvent('invoice.paid', inv, undefined, AGORA), { type: 'subscription.renewed', providerSubscriptionId: 'sub_1', at: new Date(1800000000 * 1000) });
+test('fatura de ciclo paga renova até o fim do período que a Stripe cobrou; a primeira fatura não', () => {
+  const inv = {
+    id: 'in_1', billing_reason: 'subscription_cycle', amount_paid: 1990, status_transitions: { paid_at: 1800000000 },
+    parent: { type: 'subscription_details', subscription_details: { subscription: 'sub_1' } },
+    lines: { data: [{ period: { start: 1800000000, end: 1802592000 } }] },
+  };
+  assert.deepEqual(translateStripeEvent('invoice.paid', inv, undefined, AGORA), { type: 'subscription.renewed', providerSubscriptionId: 'sub_1', at: new Date(1800000000 * 1000), periodEnd: new Date(1802592000 * 1000) });
   assert.equal(translateStripeEvent('invoice.paid', { ...inv, billing_reason: 'subscription_create' }, undefined, AGORA).type, 'ignored');
   assert.equal(translateStripeEvent('invoice.paid', { ...inv, parent: null }, undefined, AGORA).type, 'ignored', 'fatura avulsa não é da assinatura');
+  // teste encerrado antes da hora (portal ou trial_end=now): a cobrança vem como subscription_update
+  const fimDoTeste = translateStripeEvent('invoice.paid', { ...inv, billing_reason: 'subscription_update' }, undefined, AGORA);
+  assert.equal(fimDoTeste.type, 'subscription.renewed');
+  assert.equal(translateStripeEvent('invoice.paid', { ...inv, billing_reason: 'subscription_update', amount_paid: 0 }, undefined, AGORA).type, 'ignored', 'ajuste sem cobrança não renova');
 });
 
 test('cobrança falhou e assinatura encerrada (fim das tentativas = acesso acaba já)', () => {
