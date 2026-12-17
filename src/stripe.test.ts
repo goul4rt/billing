@@ -61,6 +61,18 @@ test('webhook: aceita assinatura válida e recusa corpo mexido, segredo errado e
   await assert.rejects(async () => p.parseWebhook({ rawBody: body, headers: {}, query: {} }), { code: 'missing_webhook_signature' });
 });
 
+test('webhook guarda só o recibo: ids, tipo e status, sem e-mail, nome nem endereço de quem paga', async () => {
+  const { p } = adaptador();
+  const body = evento('customer.subscription.created', {
+    id: 'sub_1', object: 'subscription', status: 'active', customer: 'cus_1', start_date: 1797940800, metadata: { subscriptionId: 'loc_1' },
+    customer_email: 'pessoa@exemplo.com', billing_details: { name: 'Fulana', address: { line1: 'Rua X' } },
+  });
+  const r = await p.parseWebhook({ rawBody: body, headers: { 'stripe-signature': assinar(body) }, query: {} });
+  assert.deepEqual(r.payload, { id: 'evt_customer.subscription.created', type: 'customer.subscription.created', created: Math.floor(AGORA.getTime() / 1000), object: { id: 'sub_1', object: 'subscription', status: 'active' } });
+  assert.ok(!JSON.stringify(r.payload).includes('pessoa@exemplo.com'));
+  assert.equal(r.event.type, 'subscription.activated', 'a tradução continua lendo o objeto inteiro');
+});
+
 test('assinatura criada ativa (ou em teste) ativa; criada incompleta espera o pagamento', () => {
   const sub = { id: 'sub_1', customer: 'cus_1', status: 'trialing', trial_end: 1798545600, start_date: 1797940800, metadata: { subscriptionId: 'loc_1' } };
   const ev = translateStripeEvent('customer.subscription.created', sub, undefined, AGORA);

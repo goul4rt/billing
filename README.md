@@ -105,6 +105,7 @@ Como o adaptador decide:
 - **Renovação** é `invoice.paid` com `billing_reason = subscription_cycle` (inclui a primeira cobrança depois do teste).
 - **Estorno total e contestação perdida** cortam o acesso: o adaptador acha a assinatura pelo PaymentIntent → `invoice_payments` → `invoice.parent.subscription_details`. Reembolso parcial e contestação aberta não cortam.
 - **Cancelar pela pessoa** vira `cancel_at_period_end`; troca de plano e estorno encerram na hora.
+- O que fica em `billing.events` é um recibo: id e tipo do evento, id, tipo e status do objeto. E-mail, nome e endereço de quem paga ficam só na Stripe.
 - Preço: um Product por plano (`<namespace>_<plano>`) e um Price por valor e intervalo, achado pela `lookup_key`. Trimestre e semestre viram mês com `interval_count`. O teste grátis vai no Checkout (`trial_period_days`).
 
 ## AbacatePay: configuração

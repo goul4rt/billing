@@ -251,7 +251,9 @@ export function stripe(o: StripeOptions): Provider {
       } else {
         event = translateStripeEvent(corpo.type, obj, corpo.data?.previous_attributes, at);
       }
-      return { id: corpo.id, name: corpo.type, payload: corpo, event };
+      // o recibo que fica no banco (billing.events) não leva e-mail, nome nem endereço de quem paga: só ids e estado
+      const recibo = { id: corpo.id, type: corpo.type, created: corpo.created, object: { id: obj?.id ?? null, object: obj?.object ?? null, status: obj?.status ?? null } };
+      return { id: corpo.id, name: corpo.type, payload: recibo, event };
     },
   };
 }
