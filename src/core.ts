@@ -66,6 +66,11 @@ export function addInterval(d: Date, interval: Interval): Date {
 }
 
 /** A regra de acesso inteira mora aqui (e em `accessSql`, que espelha esta). */
+/** Já teve o teste grátis do gateway (o teste dado pelo app, provider 'trial', não conta). */
+export function hadGatewayTrial(todas: Pick<Subscription, 'trialStart' | 'provider'>[], providerId: string): boolean {
+  return todas.some((s) => s.trialStart && s.provider === providerId);
+}
+
 export function hasAccess(s: Subscription, now: Date): boolean {
   if (VIVAS.has(s.status)) return !GRANT_PROVIDERS.has(s.provider) || s.periodEnd === null || s.periodEnd > now;
   // cancelada (pela pessoa ou pelo gateway) mantém o que já foi pago
@@ -413,8 +418,9 @@ export function createBilling(o: BillingOptions) {
         if (igual) throw new BillingError('already_subscribed', 409);
         const { price, coupon } = await cotar(ref, pl, Boolean(input.annual), input.coupon);
         const troca = todas.some((s) => hasAccess(s, t) && s.provider === o.provider.id);
-        // um teste grátis do gateway por referência, em qualquer plano; nunca na troca nem com cupom (o gateway recusa)
-        const trialDays = pl.freeTrial && !troca && !coupon && !todas.some((s) => s.trialStart) ? pl.freeTrial.days : null;
+        // um teste grátis do gateway por referência, em qualquer plano; nunca na troca nem com cupom (o gateway recusa).
+        // Teste dado pelo app (grant) não conta: é cortesia de quem vende, não o teste do gateway.
+        const trialDays = pl.freeTrial && !troca && !coupon && !hadGatewayTrial(todas, o.provider.id) ? pl.freeTrial.days : null;
         for (const s of todas) {
           if (s.status !== 'incomplete') continue;
           await store.update(s.id, { status: 'incomplete_expired' });
