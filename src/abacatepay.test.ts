@@ -20,9 +20,9 @@ const COMPLETED = {
 const assinar = (corpo: string) => createHmac('sha256', ABACATEPAY_WEBHOOK_PUBLIC_KEY).update(corpo).digest('base64');
 const p = abacatepay({ apiKey: 'k', webhookSecret: 'segredo-do-webhook' });
 
-test('webhook válido vira evento normalizado', () => {
+test('webhook válido vira evento normalizado', async () => {
   const raw = JSON.stringify(COMPLETED);
-  const w = p.parseWebhook({ rawBody: raw, headers: { 'x-webhook-signature': assinar(raw) }, query: { webhookSecret: 'segredo-do-webhook' } });
+  const w = await p.parseWebhook({ rawBody: raw, headers: { 'x-webhook-signature': assinar(raw) }, query: { webhookSecret: 'segredo-do-webhook' } });
   assert.equal(w.id, 'log_taQArRTApemxwcbw5EJeF3hS');
   assert.deepEqual(w.event, {
     type: 'subscription.activated', providerSubscriptionId: 'subs_tAF', providerCheckoutId: 'bill_jskd', providerCustomerId: 'cust_def456', externalId: null,

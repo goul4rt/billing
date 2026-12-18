@@ -24,6 +24,7 @@ CREATE TABLE billing.subscriptions (
   amount int,
   "interval" text CHECK ("interval" IN ('week', 'month', 'quarter', 'semester', 'year')),
   coupon text,
+  buyer_id text, -- quem pagou (id do usuário no app); só essa pessoa abre o portal e cancela
   created_at timestamptz NOT NULL DEFAULT clock_timestamp(), -- não now(): sob a trava, a ordem é a de chegada
   updated_at timestamptz NOT NULL DEFAULT now(),
   UNIQUE (provider, provider_subscription_id),

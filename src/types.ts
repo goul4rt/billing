@@ -79,6 +79,8 @@ export type Subscription = {
   amount: number | null;
   interval: Interval | null;
   coupon: string | null;
+  /** Quem pagou (`User.id`). Só essa pessoa abre o portal e cancela; o cliente do gateway é dela. Nulo nas concedidas. */
+  buyerId: string | null;
   createdAt: Date;
   updatedAt: Date;
 };
@@ -116,12 +118,18 @@ export type Customer = { referenceId: string; email: string; name?: string | nul
 /** Evento do gateway já traduzido. O adaptador só traduz; quem decide o estado é o core. */
 export type BillingEvent =
   | { type: 'subscription.activated'; providerSubscriptionId: string; providerCheckoutId: string | null; providerCustomerId: string | null; externalId: string | null; at: Date; trialEnd: Date | null }
-  | { type: 'subscription.renewed'; providerSubscriptionId: string; at: Date }
+  /** `periodEnd`: fim do período que o gateway acabou de cobrar, quando ele diz (Stripe). Sem ele, o core soma o intervalo. */
+  | { type: 'subscription.renewed'; providerSubscriptionId: string; at: Date; periodEnd?: Date | null }
+  /** Cancelamento no fim do período marcado (ou desfeito) fora do app, ex.: portal do gateway. */
+  | { type: 'subscription.cancel_scheduled'; providerSubscriptionId: string; cancelAtPeriodEnd: boolean; at: Date }
   | { type: 'subscription.payment_failed'; providerSubscriptionId: string; attempt: number | null }
-  /** `exhausted`: o gateway desistiu de cobrar (fim das retentativas); acesso termina já. */
-  | { type: 'subscription.canceled'; providerSubscriptionId: string; at: Date; exhausted: boolean }
-  /** Estorno ou chargeback: acesso termina já. */
-  | { type: 'payment.reversed'; providerCheckoutId: string; at: Date; reason: 'refund' | 'dispute' }
+  /**
+   * `exhausted`: o gateway desistiu de cobrar (fim das retentativas); acesso termina já.
+   * `stillOpen`: o gateway deixou a assinatura aberta sem pagamento (Stripe: `unpaid`, `paused`); o core manda cancelar.
+   */
+  | { type: 'subscription.canceled'; providerSubscriptionId: string; at: Date; exhausted: boolean; stillOpen?: boolean }
+  /** Estorno ou chargeback: acesso termina já. O gateway diz o checkout (AbacatePay) ou a assinatura (Stripe). */
+  | { type: 'payment.reversed'; providerCheckoutId: string | null; providerSubscriptionId?: string | null; at: Date; reason: 'refund' | 'dispute' }
   | { type: 'ignored' };
 
 export type WebhookInput = { rawBody: string; headers: Record<string, string | string[] | undefined>; query: Record<string, string | undefined> };
@@ -140,16 +148,28 @@ export type Provider = {
   ensureCustomer(customer: Customer): Promise<string>;
   createCheckout(input: {
     subscriptionId: string;
+    /** Dono da assinatura (usuário, organização, servidor). */
+    referenceId: string;
     priceId: string;
     customerId: string;
+    /** Teste grátis do gateway, quando o core decidiu dar (um por referência). Quem põe o teste no produto ignora. */
+    trialDays: number | null;
     successUrl: string;
     cancelUrl: string;
   }): Promise<{ checkoutId: string; url: string }>;
-  /** Cancela no gateway: sem cobranças futuras. */
-  cancel(providerSubscriptionId: string): Promise<void>;
+  /**
+   * Cancela no gateway: sem cobranças futuras. `atPeriodEnd` (cancelamento pela pessoa): quem sabe, deixa a
+   * assinatura viva até o fim do período pago; sem ele (troca de plano, estorno), encerra já.
+   */
+  cancel(providerSubscriptionId: string, opts?: { atPeriodEnd?: boolean }): Promise<void>;
+  /**
+   * Invalida um checkout aberto e ainda não pago (a pessoa abriu outro). Sem isso o link antigo continua
+   * pagável e vira segunda cobrança. Pode lançar se o checkout já foi concluído: o core segue.
+   */
+  expireCheckout?(checkoutId: string): Promise<void>;
   portal(input: { customerId: string; checkoutId: string; returnUrl: string }): Promise<{ url: string }>;
-  /** Lança `WebhookError` se o segredo ou a assinatura não batem. */
-  parseWebhook(input: WebhookInput): ParsedWebhook;
+  /** Lança `WebhookError` se o segredo ou a assinatura não batem. Pode ir à API (ex.: achar a assinatura de um estorno). */
+  parseWebhook(input: WebhookInput): ParsedWebhook | Promise<ParsedWebhook>;
   /** Recupera o vínculo quando o evento chega sem o checkout (ex.: trial_started). */
   findSubscription?(providerSubscriptionId: string): Promise<{ checkoutId: string | null; externalId: string | null } | null>;
 };
@@ -171,7 +191,7 @@ export type Store = {
   catalog?: CatalogStore;
 };
 
-export type SubscriptionFilter = { status?: Status[]; referenceId?: string; plan?: string; limit?: number; offset?: number };
+export type SubscriptionFilter = { status?: Status[]; referenceId?: string; plan?: string; /** Quem pagou (para a pessoa achar as próprias). */ buyerId?: string; limit?: number; offset?: number };
 
 export type CatalogStore = {
   listPlans(): Promise<Plan[]>;

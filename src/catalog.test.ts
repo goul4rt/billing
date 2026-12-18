@@ -136,10 +136,42 @@ test('plano interno ou arquivado não vende', async () => {
 });
 
 test('cortesia sem fim e accessSql cobre as concedidas', () => {
-  const base = { id: 'x', referenceId: 'u', plan: 'p', annual: false, providerCustomerId: null, providerSubscriptionId: null, providerCheckoutId: null, periodStart: null, cancelAtPeriodEnd: false, canceledAt: null, endedAt: null, trialStart: null, trialEnd: null, amount: 0, interval: null, coupon: null, createdAt: new Date(), updatedAt: new Date() };
+  const base = { id: 'x', referenceId: 'u', plan: 'p', annual: false, providerCustomerId: null, providerSubscriptionId: null, providerCheckoutId: null, periodStart: null, cancelAtPeriodEnd: false, canceledAt: null, endedAt: null, trialStart: null, trialEnd: null, amount: 0, interval: null, coupon: null, buyerId: null, createdAt: new Date(), updatedAt: new Date() };
   const t = new Date('2026-01-01');
   assert.equal(hasAccess({ ...base, status: 'active', provider: 'courtesy', periodEnd: null }, t), true);
   assert.equal(hasAccess({ ...base, status: 'trialing', provider: 'trial', periodEnd: new Date('2025-12-31') }, t), false);
   assert.equal(hasAccess({ ...base, status: 'active', provider: 'abacatepay', periodEnd: new Date('2025-12-31') }, t), true, 'paga: quem encerra é o gateway');
   assert.match(accessSql('w.id'), /provider NOT IN \('trial', 'courtesy', 'cortesia'\)/);
+});
+
+test('plano com anual abaixo do mínimo cobrável não é salvo', async () => {
+  const { billing } = await montar();
+  const base = { name: 'x', title: 'X', price: { amount: 1990, interval: 'month' as const } };
+  await assert.rejects(billing.admin.savePlan({ ...base, annual: { amount: 0, interval: 'year' } }), { code: 'invalid_price' });
+  await assert.rejects(billing.admin.savePlan({ ...base, annual: { amount: 90, interval: 'year' } }), { code: 'invalid_price' });
+  await billing.admin.savePlan({ ...base, annual: { amount: 100, interval: 'year' } });
+  // o mensal pode ser zero (plano grátis ou interno)
+  await billing.admin.savePlan({ name: 'gratis', title: 'Grátis', price: { amount: 0, interval: 'month' } });
+});
+
+test('troca de plano durante o teste do gateway: os dias de teste não viram crédito', async () => {
+  const { billing, enviar, ativar, ir } = await montar();
+  const r1 = await billing.upgrade({ user, plan: 'essencial', ...URLS });
+  await enviar({ type: 'subscription.activated', providerSubscriptionId: 'sub_1', providerCheckoutId: null, providerCustomerId: null, externalId: r1.subscriptionId, at: new Date('2026-03-01T12:00:00Z'), trialEnd: new Date('2026-03-08T12:00:00Z') });
+  ir(new Date('2026-03-02T12:00:00Z'));
+  const r2 = await billing.upgrade({ user, plan: 'completo', ...URLS });
+  await ativar(r2.subscriptionId, 'sub_2', new Date('2026-03-02T12:00:00Z'));
+  assert.equal((await billing.entitlements('ws1')).subscription!.periodEnd!.toISOString(), '2026-04-02T12:00:00.000Z', 'um mês, sem os 6 dias de teste que sobravam');
+});
+
+test('assinaturas de quem pagou: o filtro por comprador não traz as dos outros', async () => {
+  const { billing, ativar } = await montar();
+  const outro = { id: 'ws2', email: 'outro@x.test' };
+  const r1 = await billing.upgrade({ user, plan: 'essencial', ...URLS });
+  const r2 = await billing.upgrade({ user: outro, plan: 'completo', ...URLS });
+  await ativar(r1.subscriptionId, 'sub_1');
+  await ativar(r2.subscriptionId, 'sub_2');
+  const minhas = await billing.admin.listSubscriptions({ buyerId: 'ws1', status: ['active'] });
+  assert.deepEqual(minhas.map((s) => s.id), [r1.subscriptionId]);
+  assert.equal((await billing.admin.listSubscriptions({ buyerId: 'ninguem' })).length, 0);
 });

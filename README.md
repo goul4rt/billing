@@ -3,7 +3,7 @@
 Assinaturas com o gateway como adaptador, no molde dos plugins de assinatura do Better Auth (Stripe/Chargebee): `referenceId` (usuário ou organização), `upgrade` / `list` / `cancel` / `portal` e ganchos de ciclo de vida. A diferença é que **o estado é do app**: o gateway cobra e avisa, e a regra de acesso (`hasAccess`) e os gates de cada plano moram aqui. Trocar de gateway é escrever outro adaptador.
 
 ```
-app ── createBilling ──► core.ts ──► Provider (abacatepay.ts | fake)
+app ── createBilling ──► core.ts ──► Provider (stripe.ts | abacatepay.ts | fake)
                             └──────► Store (sql.ts: Prisma | postgres.js | memory)
 gateway ── webhook ──► web.ts / fastify.ts (corpo cru) ──► core.handleWebhook
 ```
@@ -13,10 +13,10 @@ gateway ── webhook ──► web.ts / fastify.ts (corpo cru) ──► core.
 Sem registry: dependência git com tag. O pacote é TypeScript cru (Node ≥ 22.18 tira os tipos sozinho; no Next, ponha em `transpilePackages`).
 
 ```json
-"@ogoulart/billing": "github:goul4rt/billing#v0.2.0"
+"@ogoulart/billing": "github:goul4rt/billing#v0.3.0"
 ```
 
-Banco: `src/schema.sql` (esquema completo) ou, vindo da 0.1, `src/migrations/0002_catalog.sql`.
+Banco: `src/schema.sql` (esquema completo) ou as migrações em ordem: vindo da 0.1, `src/migrations/0002_catalog.sql`; vindo da 0.2, `src/migrations/0003_buyer.sql`.
 
 ## Uso
 
@@ -64,9 +64,13 @@ Planos fixos no código continuam valendo (`plans: [...]` em vez do catálogo).
 
 ## Regras que o core garante
 
+- **A assinatura é de quem pagou** (`buyerId`). Só essa pessoa abre o portal e cancela; outro membro da mesma referência recebe 403 `not_the_buyer` e, se assinar depois, ganha um cliente próprio no gateway (não vê e-mail, cartão nem faturas de quem pagou antes). O admin encerra qualquer uma por `admin.endSubscription`.
 - **Uma assinatura paga por referência.** `upgrade` trava a referência (`pg_advisory_xact_lock`): duas abas clicando juntas não abrem dois checkouts válidos.
 - **Acesso = pago até `periodEnd`.** Cancelar não corta o acesso: para a cobrança no gateway e mantém até o fim do período (ou do teste). Estorno, chargeback perdido ou fim das retentativas cortam na hora.
 - **`past_due` mantém acesso** enquanto o gateway tenta cobrar de novo.
+- **Um checkout por vez.** Abrir outro checkout expira o anterior no gateway (`expireCheckout`). Se o antigo for pago mesmo assim e já houver outra assinatura em vigor, ou se a linha tiver sido encerrada pelo admin, a assinatura criada por ele não dá acesso e é cancelada no gateway (log `billing.orphan_activation`; se houve cobrança, o estorno é manual). Pago sozinho, vale. Dias de teste do gateway não viram crédito na troca.
+- **Quem pagou abre o portal mesmo sem acesso à referência** (saiu, foi rebaixado): senão continuaria sendo cobrado sem ter onde cancelar. Assinar, listar e cancelar pelo app continuam exigindo acesso.
+- **Preço anual tem o mesmo mínimo do gateway** (R$ 1,00). O mensal pode ser zero em plano grátis ou interno, que não vende.
 - **Renovação conta do fim do período**, não da data do pagamento.
 - **Troca de plano = nova assinatura.** A antiga só encerra quando a nova é paga (é cancelada no gateway); os dias pagos que sobraram viram dias a mais na nova. Teste e cortesia encerram sem crédito. Se o gateway cobrar a antiga depois, ela não reabre e é cancelada de novo.
 - **Concedidas pelo app** (`trial`, `courtesy`) terminam em `periodEnd`, sem gateway nem cron: o acesso é calculado na leitura.
@@ -76,14 +80,39 @@ Planos fixos no código continuam valendo (`plans: [...]` em vez do catálogo).
 
 ## Gateways
 
-| | AbacatePay | Stripe (a escrever) |
+| | AbacatePay | Stripe |
 |---|---|---|
-| Métodos | Cartão e Pix Automático | Cartão, boleto |
+| Métodos | Cartão e Pix Automático | Os do Dashboard (cartão, boleto, Pix Automático) |
 | Cancelar no fim do ciclo | não (API cancela na hora; o core segura o acesso) | sim (`cancel_at_period_end`) |
 | Portal | sim (sem URL de volta) | sim |
 | Origem do webhook | `?webhookSecret=` + HMAC `X-Webhook-Signature` | `Stripe-Signature` |
 
-Um adaptador novo implementa `Provider` (`types.ts`): `ensurePrice`, `ensureCustomer`, `createCheckout`, `cancel`, `portal`, `parseWebhook` (traduz para `BillingEvent`) e, opcional, `findSubscription`.
+Um adaptador novo implementa `Provider` (`types.ts`): `ensurePrice`, `ensureCustomer`, `createCheckout`, `cancel`, `portal`, `parseWebhook` (traduz para `BillingEvent`; pode ser assíncrono) e, opcional, `findSubscription`.
+
+## Stripe: configuração
+
+```ts
+import { stripe } from '@ogoulart/billing';
+const provider = stripe({ apiKey: process.env.STRIPE_SECRET_KEY!, webhookSecret: process.env.STRIPE_WEBHOOK_SECRET!, namespace: 'meuapp' });
+```
+
+1. **Sandbox para desenvolver**, não o modo de teste compartilhado nem a conta real. Um sandbox para o dev local e outro para a CI.
+2. **Chave restrita (`rk_`)**, uma por ambiente, nunca a de acesso total (`sk_`). Permissões: escrita em Products, Prices, Customers, Checkout Sessions, Subscriptions e Customer portal; leitura em Invoices e Charges. Política de IP na chave de produção.
+3. **Webhook** `https://SEU_APP/<rota>/webhook/stripe` com os eventos `customer.subscription.created`, `customer.subscription.updated`, `customer.subscription.deleted`, `invoice.paid`, `invoice.payment_failed`, `charge.refunded` e `charge.dispute.closed`. Para avisar a equipe (sem mexer no acesso), some `charge.dispute.created` e `radar.early_fraud_warning.created` e trate no `onEvent`.
+4. **Métodos de pagamento** no Dashboard (o adaptador não manda `payment_method_types`). Pix em assinatura é o Pix Automático, ligado em Configurações > Formas de pagamento.
+5. **Portal do cliente** configurado no Dashboard (cancelar, trocar cartão). Cancelar pelo portal chega como `customer.subscription.deleted` no fim do período.
+6. Versão da API fixa em `STRIPE_API_VERSION`; o endpoint de webhook deve ser criado na mesma versão.
+
+Como o adaptador decide:
+
+- **Fim das retentativas:** `customer.subscription.deleted` com motivo `payment_failed` corta o acesso. Se a conta estiver em "marcar como não paga" ou a assinatura for pausada, a Stripe manda `updated` com `unpaid`/`paused`: o adaptador corta o acesso e cancela a assinatura lá. Em Billing > Cobranças recorrentes, prefira "cancelar a assinatura" e um número curto de retentativas (o acesso segue durante elas).
+- **Ativação** vem da assinatura (`customer.subscription.created` já ativa ou em teste, ou `updated` saindo de `incomplete`): com boleto e Pix o checkout termina antes do pagamento cair.
+- **Renovação** é `invoice.paid` com `billing_reason = subscription_cycle` (inclui a primeira cobrança depois do teste).
+- **Estorno total e contestação perdida** cortam o acesso: o adaptador acha a assinatura pelo PaymentIntent → `invoice_payments` → `invoice.parent.subscription_details`. Reembolso parcial e contestação aberta não cortam.
+- **Cancelar pela pessoa** vira `cancel_at_period_end`; troca de plano e estorno encerram na hora. Cancelar ou desfazer pelo portal (`cancel_at_period_end` ou `cancel_at`) chega como `subscription.cancel_scheduled`.
+- **Portal com configuração própria** (criada uma vez por `namespace`, metadata `billing_ns`): cancelar no fim do período, trocar a forma de pagamento e ver faturas. Suspender e trocar de plano ficam desligados, porque o pacote não traduz esses eventos.
+- O que fica em `billing.events` é um recibo: id e tipo do evento, id, tipo e status do objeto. E-mail, nome e endereço de quem paga ficam só na Stripe.
+- Preço: um Product por plano (`<namespace>_<plano>`) e um Price por valor e intervalo, achado pela `lookup_key`. Trimestre e semestre viram mês com `interval_count`. O teste grátis vai no Checkout (`trial_period_days`).
 
 ## AbacatePay: configuração
 
@@ -96,7 +125,7 @@ Um adaptador novo implementa `Provider` (`types.ts`): `ensurePrice`, `ensureCust
 
 ## Testes
 
-`node --test 'src/**/*.test.ts'`: ciclo de vida com o gateway falso, idempotência, teste grátis, estorno, troca de plano com crédito, cupom, overrides, concedidas, segurança das URLs, HMAC e tradução dos eventos com o payload da documentação da AbacatePay.
+`node --test 'src/**/*.test.ts'`: ciclo de vida com o gateway falso, assinatura e tradução dos webhooks da Stripe (com estorno resolvido pela API falsa), idempotência, teste grátis, estorno, troca de plano com crédito, cupom, overrides, concedidas, segurança das URLs, HMAC e tradução dos eventos com o payload da documentação da AbacatePay.
 
 ## Fora por enquanto
 
