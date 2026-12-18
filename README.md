@@ -68,6 +68,9 @@ Planos fixos no código continuam valendo (`plans: [...]` em vez do catálogo).
 - **Uma assinatura paga por referência.** `upgrade` trava a referência (`pg_advisory_xact_lock`): duas abas clicando juntas não abrem dois checkouts válidos.
 - **Acesso = pago até `periodEnd`.** Cancelar não corta o acesso: para a cobrança no gateway e mantém até o fim do período (ou do teste). Estorno, chargeback perdido ou fim das retentativas cortam na hora.
 - **`past_due` mantém acesso** enquanto o gateway tenta cobrar de novo.
+- **Um checkout por vez.** Abrir outro checkout expira o anterior no gateway (`expireCheckout`). Se o antigo for pago mesmo assim e já houver outra assinatura em vigor, ou se a linha tiver sido encerrada pelo admin, a assinatura criada por ele não dá acesso e é cancelada no gateway (log `billing.orphan_activation`; se houve cobrança, o estorno é manual). Pago sozinho, vale. Dias de teste do gateway não viram crédito na troca.
+- **Quem pagou abre o portal mesmo sem acesso à referência** (saiu, foi rebaixado): senão continuaria sendo cobrado sem ter onde cancelar. Assinar, listar e cancelar pelo app continuam exigindo acesso.
+- **Preço anual tem o mesmo mínimo do gateway** (R$ 1,00). O mensal pode ser zero em plano grátis ou interno, que não vende.
 - **Renovação conta do fim do período**, não da data do pagamento.
 - **Troca de plano = nova assinatura.** A antiga só encerra quando a nova é paga (é cancelada no gateway); os dias pagos que sobraram viram dias a mais na nova. Teste e cortesia encerram sem crédito. Se o gateway cobrar a antiga depois, ela não reabre e é cancelada de novo.
 - **Concedidas pelo app** (`trial`, `courtesy`) terminam em `periodEnd`, sem gateway nem cron: o acesso é calculado na leitura.
@@ -102,6 +105,7 @@ const provider = stripe({ apiKey: process.env.STRIPE_SECRET_KEY!, webhookSecret:
 
 Como o adaptador decide:
 
+- **Fim das retentativas:** `customer.subscription.deleted` com motivo `payment_failed` corta o acesso. Se a conta estiver em "marcar como não paga" ou a assinatura for pausada, a Stripe manda `updated` com `unpaid`/`paused`: o adaptador corta o acesso e cancela a assinatura lá. Em Billing > Cobranças recorrentes, prefira "cancelar a assinatura" e um número curto de retentativas (o acesso segue durante elas).
 - **Ativação** vem da assinatura (`customer.subscription.created` já ativa ou em teste, ou `updated` saindo de `incomplete`): com boleto e Pix o checkout termina antes do pagamento cair.
 - **Renovação** é `invoice.paid` com `billing_reason = subscription_cycle` (inclui a primeira cobrança depois do teste).
 - **Estorno total e contestação perdida** cortam o acesso: o adaptador acha a assinatura pelo PaymentIntent → `invoice_payments` → `invoice.parent.subscription_details`. Reembolso parcial e contestação aberta não cortam.

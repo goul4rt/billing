@@ -78,6 +78,9 @@ export function fakeProvider(): Provider & { calls: string[] } {
     async cancel(id) {
       calls.push(`cancel:${id}`);
     },
+    async expireCheckout(id) {
+      calls.push(`expire:${id}`);
+    },
     portal: async () => ({ url: 'https://fake.portal/' }),
     parseWebhook(w) {
       const j = JSON.parse(w.rawBody, (k, v) => (typeof v === 'string' && /^\d{4}-\d\d-\d\dT/.test(v) ? new Date(v) : v)) as { id: string; event: BillingEvent };

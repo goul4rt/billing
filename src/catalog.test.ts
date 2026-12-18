@@ -143,3 +143,23 @@ test('cortesia sem fim e accessSql cobre as concedidas', () => {
   assert.equal(hasAccess({ ...base, status: 'active', provider: 'abacatepay', periodEnd: new Date('2025-12-31') }, t), true, 'paga: quem encerra é o gateway');
   assert.match(accessSql('w.id'), /provider NOT IN \('trial', 'courtesy', 'cortesia'\)/);
 });
+
+test('plano com anual abaixo do mínimo cobrável não é salvo', async () => {
+  const { billing } = await montar();
+  const base = { name: 'x', title: 'X', price: { amount: 1990, interval: 'month' as const } };
+  await assert.rejects(billing.admin.savePlan({ ...base, annual: { amount: 0, interval: 'year' } }), { code: 'invalid_price' });
+  await assert.rejects(billing.admin.savePlan({ ...base, annual: { amount: 90, interval: 'year' } }), { code: 'invalid_price' });
+  await billing.admin.savePlan({ ...base, annual: { amount: 100, interval: 'year' } });
+  // o mensal pode ser zero (plano grátis ou interno)
+  await billing.admin.savePlan({ name: 'gratis', title: 'Grátis', price: { amount: 0, interval: 'month' } });
+});
+
+test('troca de plano durante o teste do gateway: os dias de teste não viram crédito', async () => {
+  const { billing, enviar, ativar, ir } = await montar();
+  const r1 = await billing.upgrade({ user, plan: 'essencial', ...URLS });
+  await enviar({ type: 'subscription.activated', providerSubscriptionId: 'sub_1', providerCheckoutId: null, providerCustomerId: null, externalId: r1.subscriptionId, at: new Date('2026-03-01T12:00:00Z'), trialEnd: new Date('2026-03-08T12:00:00Z') });
+  ir(new Date('2026-03-02T12:00:00Z'));
+  const r2 = await billing.upgrade({ user, plan: 'completo', ...URLS });
+  await ativar(r2.subscriptionId, 'sub_2', new Date('2026-03-02T12:00:00Z'));
+  assert.equal((await billing.entitlements('ws1')).subscription!.periodEnd!.toISOString(), '2026-04-02T12:00:00.000Z', 'um mês, sem os 6 dias de teste que sobravam');
+});

@@ -179,3 +179,135 @@ test('cancelamento agendado pelo portal do gateway aparece; desfazer volta a ren
   assert.equal(s.cancelAtPeriodEnd, false);
   assert.equal(s.endedAt, null);
 });
+
+// --- checkout antigo continua pagável no gateway (auditoria de 17/12/2026) ---
+
+const ativada = (sub: string, externalId: string, trialEnd: Date | null = null, at = new Date('2026-01-31T12:00:00Z')): BillingEvent =>
+  ({ type: 'subscription.activated', providerSubscriptionId: sub, providerCheckoutId: null, providerCustomerId: null, externalId, at, trialEnd });
+
+test('abrir outro checkout expira o anterior no gateway', async () => {
+  const { billing, store, provider } = montar();
+  const r1 = await billing.upgrade({ user, plan: 'mensal', ...URLS });
+  const chk1 = (await store.byId(r1.subscriptionId))!.providerCheckoutId;
+  await billing.upgrade({ user, plan: 'mensal', ...URLS });
+  assert.ok(provider.calls.includes(`expire:${chk1}`), 'o link antigo deixa de ser pagável');
+  assert.equal((await store.byId(r1.subscriptionId))!.status, 'incomplete_expired');
+});
+
+test('gateway que falha ao expirar o checkout antigo não trava o novo', async () => {
+  const { billing, provider } = montar();
+  provider.expireCheckout = async () => { throw new Error('sessão já concluída'); };
+  await billing.upgrade({ user, plan: 'mensal', ...URLS });
+  const r2 = await billing.upgrade({ user, plan: 'mensal', ...URLS });
+  assert.match(r2.url, /^https:\/\/app\.test\/ok#fake-/);
+});
+
+test('pagar o checkout antigo com outra assinatura em vigor não ativa nem cobra em dobro', async () => {
+  const { billing, store, provider, enviar } = montar();
+  const antigo = await billing.upgrade({ user, plan: 'mensal', ...URLS });
+  const novo = await billing.upgrade({ user, plan: 'mensal', ...URLS });
+  await enviar(ativada('sub_novo', novo.subscriptionId));
+  provider.calls.length = 0;
+
+  const r = await enviar(ativada('sub_antigo', antigo.subscriptionId));
+  assert.equal(r.subscriptionId, null);
+  assert.deepEqual(provider.calls, ['cancel:sub_antigo'], 'a segunda para de cobrar na hora');
+  assert.equal((await store.byId(antigo.subscriptionId))!.status, 'incomplete_expired');
+  const vivas = (await store.list('u1')).filter((s) => hasAccess(s, new Date('2026-01-31T12:00:00Z')));
+  assert.deepEqual(vivas.map((s) => s.providerSubscriptionId), ['sub_novo']);
+});
+
+test('vários checkouts com teste, todos pagos: o teste não soma', async () => {
+  const { billing, provider, enviar } = montar();
+  const fimDoTeste = new Date('2026-02-07T12:00:00Z');
+  const a = await billing.upgrade({ user, plan: 'mensal', ...URLS });
+  const b = await billing.upgrade({ user, plan: 'mensal', ...URLS });
+  const c = await billing.upgrade({ user, plan: 'mensal', ...URLS });
+  await enviar(ativada('sub_a', a.subscriptionId, fimDoTeste));
+  await enviar(ativada('sub_b', b.subscriptionId, fimDoTeste));
+  await enviar(ativada('sub_c', c.subscriptionId, fimDoTeste));
+  const s = (await billing.access('u1')).subscription!;
+  assert.equal(s.providerSubscriptionId, 'sub_c');
+  assert.equal(s.periodEnd!.toISOString(), fimDoTeste.toISOString(), '7 dias, não 14 nem 21');
+  assert.ok(provider.calls.includes('cancel:sub_a') && provider.calls.includes('cancel:sub_b'), 'as outras param no gateway');
+});
+
+test('checkout antigo pago sem nenhuma outra em vigor vale: a pessoa pagou', async () => {
+  const { billing, provider, enviar } = montar();
+  const antigo = await billing.upgrade({ user, plan: 'mensal', ...URLS });
+  await billing.upgrade({ user, plan: 'mensal', ...URLS }); // aberto e abandonado
+  await enviar(ativada('sub_antigo', antigo.subscriptionId));
+  const a = await billing.access('u1');
+  assert.equal(a.active, true);
+  assert.equal(a.subscription!.providerSubscriptionId, 'sub_antigo');
+  assert.ok(!provider.calls.includes('cancel:sub_antigo'));
+});
+
+test('assinatura encerrada pelo admin antes do pagamento não reabre', async () => {
+  const { billing, provider, enviar } = montar();
+  const r = await billing.upgrade({ user, plan: 'mensal', ...URLS });
+  await billing.admin.endSubscription(r.subscriptionId);
+  await enviar(ativada('sub_1', r.subscriptionId));
+  assert.equal((await billing.access('u1')).active, false);
+  assert.ok(provider.calls.includes('cancel:sub_1'));
+});
+
+test('ativação repetida da mesma assinatura (dois eventos do gateway) não derruba nem cancela', async () => {
+  const { billing, provider, enviar } = montar();
+  const r = await billing.upgrade({ user, plan: 'mensal', ...URLS });
+  await enviar(ativada('sub_1', r.subscriptionId));
+  await enviar(ativada('sub_1', r.subscriptionId));
+  assert.equal((await billing.access('u1')).active, true);
+  assert.ok(!provider.calls.includes('cancel:sub_1'));
+});
+
+test('cancelada pela pessoa e ainda no período pago: ativação atrasada da mesma assinatura não cancela no gateway', async () => {
+  const { billing, provider, enviar } = montar();
+  const r = await billing.upgrade({ user, plan: 'mensal', ...URLS });
+  await enviar(ativada('sub_1', r.subscriptionId));
+  await enviar({ type: 'subscription.canceled', providerSubscriptionId: 'sub_1', at: new Date('2026-02-01T00:00:00Z'), exhausted: false });
+  provider.calls.length = 0;
+  await enviar(ativada('sub_1', r.subscriptionId));
+  assert.deepEqual(provider.calls, []);
+  assert.equal((await billing.access('u1')).subscription!.status, 'canceled');
+});
+
+test('assinatura não paga que o gateway mantém aberta (unpaid, pausada): corta o acesso e cancela no gateway', async () => {
+  const { billing, provider, enviar, avancar } = montar();
+  const r = await billing.upgrade({ user, plan: 'mensal', ...URLS });
+  await enviar(ativada('sub_1', r.subscriptionId));
+  await enviar({ type: 'subscription.payment_failed', providerSubscriptionId: 'sub_1', attempt: 4 });
+  avancar(new Date('2026-02-20T00:00:01Z'));
+  assert.equal((await billing.access('u1')).active, true, 'vencida, mas o gateway ainda tenta cobrar');
+  provider.calls.length = 0;
+  await enviar({ type: 'subscription.canceled', providerSubscriptionId: 'sub_1', at: new Date('2026-02-20T00:00:00Z'), exhausted: true, stillOpen: true });
+  assert.equal((await billing.access('u1')).active, false);
+  assert.deepEqual(provider.calls, ['cancel:sub_1'], 'não fica para cobrar depois de cortado');
+});
+
+test('quem pagou abre o portal mesmo depois de perder o acesso à referência; um estranho não', async () => {
+  const store = memoryStore();
+  let acesso = true;
+  const t = new Date('2026-01-31T12:00:00Z');
+  const billing = createBilling({ provider: fakeProvider(), store, plans: PLANOS, trustedOrigins: ['https://app.test'], now: () => t, authorizeReference: () => acesso });
+  const dono = { id: 'dono', email: 'dono@x.y' };
+  const { subscriptionId } = await billing.upgrade({ user: dono, referenceId: 'g1', plan: 'mensal', ...URLS });
+  await billing.handleWebhook({ rawBody: JSON.stringify({ id: 'e1', event: ativada('sub_1', subscriptionId) }), headers: {}, query: {} });
+
+  acesso = false; // rebaixado, saiu do servidor
+  assert.equal((await billing.portal({ user: dono, referenceId: 'g1', returnUrl: 'https://app.test/x' })).url, 'https://fake.portal/');
+  await assert.rejects(billing.portal({ user: { id: 'estranho', email: 'e@x.y' }, referenceId: 'g1', returnUrl: 'https://app.test/x' }), { code: 'unauthorized_reference', status: 403 });
+  // sem acesso, só o que é dele: não assina de novo nem lista
+  await assert.rejects(billing.upgrade({ user: dono, referenceId: 'g1', plan: 'mensal', ...URLS }), { code: 'unauthorized_reference' });
+  await assert.rejects(billing.list({ user: dono, referenceId: 'g1' }), { code: 'unauthorized_reference' });
+});
+
+test('preço anual abaixo do mínimo não vende', async () => {
+  const store = memoryStore();
+  const billing = createBilling({
+    provider: fakeProvider(), store, trustedOrigins: ['https://app.test'],
+    plans: [{ name: 'p', title: 'P', price: { amount: 1990, interval: 'month' }, annual: { amount: 0, interval: 'year' } }],
+  });
+  await assert.rejects(billing.upgrade({ user, plan: 'p', annual: true, ...URLS }), { code: 'plan_not_for_sale' });
+  await billing.upgrade({ user, plan: 'p', ...URLS }); // o mensal continua à venda
+});

@@ -47,6 +47,7 @@ const id = (v: any): string | null => (typeof v === 'string' ? v : typeof v?.id 
 /** Assinatura dona da fatura (API basil+: `parent.subscription_details.subscription`). */
 const assinaturaDaFatura = (inv: any): string | null => (inv?.parent?.type === 'subscription_details' ? id(inv.parent.subscription_details?.subscription) : null);
 const COM_ACESSO = new Set(['active', 'trialing']);
+const SEM_PAGAMENTO = new Set(['unpaid', 'paused']);
 
 /**
  * Tradução de um evento da Stripe. Só o que dá para decidir com o objeto do evento; estorno e contestação
@@ -63,6 +64,11 @@ export function translateStripeEvent(type: string, o: any, previous: any, at: Da
       // cancelar ou desfazer pelo portal: a Stripe marca cancel_at_period_end ou uma data em cancel_at
       if (type === 'customer.subscription.updated' && previous && ('cancel_at_period_end' in previous || 'cancel_at' in previous) && previous.status === undefined) {
         return { type: 'subscription.cancel_scheduled', providerSubscriptionId: o.id, cancelAtPeriodEnd: o.cancel_at_period_end === true || o.cancel_at != null, at };
+      }
+      // fim das retentativas com a conta em "marcar como não paga", ou assinatura pausada: a Stripe não manda
+      // `deleted`, então sem isto o acesso ficaria para sempre sem pagamento
+      if (type === 'customer.subscription.updated' && SEM_PAGAMENTO.has(o.status)) {
+        return { type: 'subscription.canceled', providerSubscriptionId: o.id, at, exhausted: true, stillOpen: true };
       }
       if (!COM_ACESSO.has(o.status)) return { type: 'ignored' };
       // updated só ativa na saída de incomplete (pagamento assíncrono). trialing -> active é renovação (invoice.paid).
@@ -235,6 +241,10 @@ export function stripe(o: StripeOptions): Provider {
         integration_identifier: `${ns ? `${ns}_` : ''}premium_${[...randomBytes(8)].map((b) => String.fromCharCode(97 + (b % 26))).join('')}`,
       });
       return { checkoutId: r.id, url: r.url };
+    },
+
+    async expireCheckout(checkoutId) {
+      await api('POST', `/v1/checkout/sessions/${encodeURIComponent(checkoutId)}/expire`);
     },
 
     async cancel(subId, opts) {

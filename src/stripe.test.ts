@@ -287,3 +287,21 @@ test('portal usa configuração própria (cancelar no fim do período, trocar ca
   await p.portal({ customerId: 'cus_1', checkoutId: 'cs_1', returnUrl: 'https://x' });
   assert.equal(criadas, 1, 'a segunda sessão reaproveita a configuração');
 });
+
+test('assinatura que a Stripe deixa aberta sem pagamento (unpaid, paused) encerra o acesso e pede cancelamento', () => {
+  for (const status of ['unpaid', 'paused']) {
+    assert.deepEqual(
+      translateStripeEvent('customer.subscription.updated', { id: 'sub_1', status }, { status: 'past_due' }, AGORA),
+      { type: 'subscription.canceled', providerSubscriptionId: 'sub_1', at: AGORA, exhausted: true, stillOpen: true },
+    );
+  }
+  // past_due continua com acesso (retentativas em curso): quem avisa é invoice.payment_failed
+  assert.deepEqual(translateStripeEvent('customer.subscription.updated', { id: 'sub_1', status: 'past_due' }, { status: 'active' }, AGORA), { type: 'ignored' });
+});
+
+test('expirar o checkout antigo chama a sessão certa na Stripe', async () => {
+  const { p, chamadas } = adaptador({ 'POST /v1/checkout/sessions/cs_1/expire': () => ({ id: 'cs_1', status: 'expired' }) });
+  await p.expireCheckout!('cs_1');
+  assert.equal(chamadas[0].method, 'POST');
+  assert.equal(chamadas[0].path, '/v1/checkout/sessions/cs_1/expire');
+});

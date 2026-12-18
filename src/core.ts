@@ -126,10 +126,13 @@ export function createBilling(o: BillingOptions) {
     return l.sort((a, b) => (a.sort ?? 0) - (b.sort ?? 0) || a.price.amount - b.price.amount);
   }
 
+  async function temAcesso(user: User, ref: string, action: Action) {
+    return ref === user.id || Boolean(o.authorizeReference && (await o.authorizeReference({ user, referenceId: ref, action })));
+  }
+
   async function autorizar(user: User, referenceId: string | undefined, action: Action) {
     const ref = referenceId ?? user.id;
-    if (ref === user.id) return ref;
-    if (!o.authorizeReference || !(await o.authorizeReference({ user, referenceId: ref, action }))) throw new BillingError('unauthorized_reference', 403);
+    if (!(await temAcesso(user, ref, action))) throw new BillingError('unauthorized_reference', 403);
     return ref;
   }
 
@@ -169,8 +172,10 @@ export function createBilling(o: BillingOptions) {
   }
 
   type Aplicado = { s: Subscription; antes: Subscription; replaced?: Subscription[] };
+  /** Assinatura criada no gateway por um checkout que não vale mais: não dá acesso e é cancelada lá. */
+  type Orfa = { orfa: string; s: Subscription };
 
-  async function aplicar(store: Store, ev: BillingEvent): Promise<Aplicado | null> {
+  async function aplicar(store: Store, ev: BillingEvent): Promise<Aplicado | Orfa | null> {
     const p = o.provider.id;
     if (ev.type === 'ignored') return null;
 
@@ -191,16 +196,36 @@ export function createBilling(o: BillingOptions) {
       }
       if (!s) return null;
       await store.lockReference(s.referenceId);
+      s = (await store.byId(s.id))!; // relida sob a trava: outro evento pode ter mexido nela
+      const todas = await store.list(s.referenceId);
+      const mesma = s.providerSubscriptionId === ev.providerSubscriptionId;
+
+      // Só ativa o checkout que ainda vale. O link de um checkout continua pagável no gateway depois que a
+      // pessoa abre outro (ou que o admin encerra): sem isto, pagar o antigo reabria a linha, somava testes
+      // e deixava duas assinaturas cobrando a mesma referência.
+      if (s.status !== 'incomplete') {
+        // segundo evento da mesma assinatura (o gateway manda mais de um na ativação): segue, sem efeito novo
+        const repetida = mesma && VIVAS.has(s.status);
+        // checkout antigo pago sem nenhuma outra do gateway em vigor: a pessoa pagou, vale
+        const antigoSozinho = s.status === 'incomplete_expired' && !todas.some((x) => x.id !== s!.id && x.provider === p && hasAccess(x, ev.at));
+        if (!repetida && !antigoSozinho) {
+          // a mesma assinatura já encerrada aqui: evento atrasado, nada a fazer (cancelada pela pessoa segue viva no gateway até o fim do pago)
+          return mesma ? null : { orfa: ev.providerSubscriptionId, s };
+        }
+      }
+      const primeira = s.status === 'incomplete' || s.status === 'incomplete_expired';
       const trial = ev.trialEnd && ev.trialEnd > ev.at;
 
       // Troca de plano: as outras com acesso encerram agora. O que já foi pago no gateway e não foi usado
       // vira dias a mais na nova (teste e cortesia não contam: não foram pagos).
       const replaced: Subscription[] = [];
       let credito = 0;
-      if (s.status === 'incomplete') {
-        for (const x of await store.list(s.referenceId)) {
+      if (primeira) {
+        for (const x of todas) {
           if (x.id === s.id || !hasAccess(x, ev.at)) continue;
-          if (x.provider === p && x.periodEnd && x.periodEnd > ev.at) credito += x.periodEnd.getTime() - ev.at.getTime();
+          // dias de teste do gateway ainda por vir não foram pagos
+          const pagoDesde = x.trialEnd && x.trialEnd > ev.at ? x.trialEnd : ev.at;
+          if (x.provider === p && x.periodEnd && x.periodEnd > pagoDesde) credito += x.periodEnd.getTime() - pagoDesde.getTime();
           replaced.push(await store.update(x.id, { status: 'canceled', cancelAtPeriodEnd: true, canceledAt: x.canceledAt ?? ev.at, endedAt: ev.at, periodEnd: ev.at }));
         }
       }
@@ -259,7 +284,7 @@ export function createBilling(o: BillingOptions) {
   async function ganchos(ev: BillingEvent, r: Aplicado) {
     const h = o.hooks ?? {};
     const { s, antes } = r;
-    if (ev.type === 'subscription.activated' && antes.status === 'incomplete') {
+    if (ev.type === 'subscription.activated' && (antes.status === 'incomplete' || antes.status === 'incomplete_expired')) {
       if (s.status === 'trialing') await h.onTrialStart?.({ subscription: s });
       await h.onSubscriptionComplete?.({ subscription: s, plan: await plano(s.plan) });
       if (r.replaced?.length) await h.onPlanChange?.({ subscription: s, replaced: r.replaced });
@@ -309,6 +334,8 @@ export function createBilling(o: BillingOptions) {
       if (!Number.isInteger(pr.amount) || pr.amount < 0) throw new BillingError('invalid_price', 400);
       if (!INTERVALS.has(pr.interval)) throw new BillingError('invalid_interval', 400);
     }
+    // o mensal pode ser zero (plano grátis ou interno, que não vende); o anual só existe para vender
+    if (p.annual && p.annual.amount < MIN_AMOUNT) throw new BillingError('invalid_price', 400, 'anual abaixo do mínimo cobrável');
     if (p.freeTrial && (!Number.isInteger(p.freeTrial.days) || p.freeTrial.days < 1 || p.freeTrial.days > 90)) throw new BillingError('invalid_trial', 400);
     const features: Record<string, FeatureValue> = {};
     for (const [k, v] of Object.entries(p.features ?? {})) features[k] = validarValor(registry, k, v);
@@ -373,6 +400,7 @@ export function createBilling(o: BillingOptions) {
       const pl = await plano(input.plan);
       if (pl.archived || pl.price.amount < MIN_AMOUNT) throw new BillingError('plan_not_for_sale', 400);
       if (input.annual && !pl.annual) throw new BillingError('annual_not_available', 400);
+      if (input.annual && pl.annual!.amount < MIN_AMOUNT) throw new BillingError('plan_not_for_sale', 400);
       const successUrl = url(input.successUrl, 'success_url');
       const cancelUrl = url(input.cancelUrl, 'cancel_url');
 
@@ -387,7 +415,14 @@ export function createBilling(o: BillingOptions) {
         const troca = todas.some((s) => hasAccess(s, t) && s.provider === o.provider.id);
         // um teste grátis do gateway por referência, em qualquer plano; nunca na troca nem com cupom (o gateway recusa)
         const trialDays = pl.freeTrial && !troca && !coupon && !todas.some((s) => s.trialStart) ? pl.freeTrial.days : null;
-        for (const s of todas) if (s.status === 'incomplete') await store.update(s.id, { status: 'incomplete_expired' });
+        for (const s of todas) {
+          if (s.status !== 'incomplete') continue;
+          await store.update(s.id, { status: 'incomplete_expired' });
+          // o link antigo deixa de ser pagável; se o gateway recusar (já pago, fora do ar), a ativação dele é barrada no webhook
+          if (s.provider === o.provider.id && s.providerCheckoutId && o.provider.expireCheckout) {
+            await o.provider.expireCheckout(s.providerCheckoutId).catch((e) => log('billing.expire_checkout_failed', { subscriptionId: s.id, error: String(e) }));
+          }
+        }
 
         const priceId = await o.provider.ensurePrice(pl, price, Boolean(input.annual), trialDays);
         // o cliente do gateway é de quem paga: outro admin da mesma referência não herda e-mail, cartão nem faturas
@@ -429,11 +464,16 @@ export function createBilling(o: BillingOptions) {
     },
 
     async portal(input: { user: User; referenceId?: string; returnUrl: string }) {
-      const ref = await autorizar(input.user, input.referenceId, 'billing-portal');
-      if (!o.provider.capabilities.portal) throw new BillingError('portal_unavailable', 501);
+      const ref = input.referenceId ?? input.user.id;
       const pagas = (await o.store.list(ref)).filter((x) => x.provider === o.provider.id && x.providerCustomerId && x.providerCheckoutId && x.status !== 'incomplete' && x.status !== 'incomplete_expired');
-      // o portal mostra e-mail, faturas e cartão de quem pagou: só para essa pessoa
-      const s = pagas.find((x) => !x.buyerId || x.buyerId === input.user.id);
+      // o portal mostra e-mail, faturas e cartão de quem pagou: só para essa pessoa. E quem pagou abre o próprio
+      // mesmo sem acesso à referência (saiu, foi rebaixado): senão ficaria sendo cobrado sem ter onde cancelar.
+      let s = pagas.find((x) => x.buyerId === input.user.id);
+      if (!s) {
+        await autorizar(input.user, input.referenceId, 'billing-portal');
+        s = pagas.find((x) => !x.buyerId);
+      }
+      if (!o.provider.capabilities.portal) throw new BillingError('portal_unavailable', 501);
       if (!s) throw new BillingError(pagas.length ? 'not_the_buyer' : 'no_subscription', pagas.length ? 403 : 404);
       return o.provider.portal({ customerId: s.providerCustomerId!, checkoutId: s.providerCheckoutId!, returnUrl: url(input.returnUrl, 'return_url') });
     },
@@ -491,12 +531,19 @@ export function createBilling(o: BillingOptions) {
       });
       if (r === 'duplicate') return { duplicate: true };
       await o.hooks?.onEvent?.({ name: w.name, payload: w.payload });
+      if (r && 'orfa' in r) {
+        // se houve cobrança (sem teste), o valor fica para estornar à mão: o log leva os dois ids
+        log('billing.orphan_activation', { subscriptionId: r.s.id, referenceId: r.s.referenceId, providerSubscriptionId: r.orfa });
+        await cancelarNoGateway([r.orfa], 'billing.cancel_orphan_failed');
+        return { duplicate: false, subscriptionId: null };
+      }
       if (r) {
         // troca de plano: a antiga para de cobrar
         if (r.replaced?.length) await cancelarNoGateway(r.replaced.filter((x) => x.provider === o.provider.id).map((x) => x.providerSubscriptionId), 'billing.cancel_replaced_failed');
         // estorno/chargeback, ou cobrança de uma já encerrada: garante que o gateway não cobre de novo
         const encerrada = r.s === r.antes && r.s.status === 'canceled';
-        if ((w.event.type === 'payment.reversed' && r.antes.status !== 'canceled') || encerrada) await cancelarNoGateway([r.s.providerSubscriptionId], 'billing.cancel_after_end_failed');
+        const aberta = w.event.type === 'subscription.canceled' && w.event.stillOpen === true && r.antes.status !== 'canceled';
+        if ((w.event.type === 'payment.reversed' && r.antes.status !== 'canceled') || encerrada || aberta) await cancelarNoGateway([r.s.providerSubscriptionId], 'billing.cancel_after_end_failed');
         if (!encerrada) await ganchos(w.event, r);
       } else if (w.event.type !== 'ignored') {
         log('billing.webhook_unmatched', { name: w.name, id: w.id });

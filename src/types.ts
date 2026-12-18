@@ -123,8 +123,11 @@ export type BillingEvent =
   /** Cancelamento no fim do período marcado (ou desfeito) fora do app, ex.: portal do gateway. */
   | { type: 'subscription.cancel_scheduled'; providerSubscriptionId: string; cancelAtPeriodEnd: boolean; at: Date }
   | { type: 'subscription.payment_failed'; providerSubscriptionId: string; attempt: number | null }
-  /** `exhausted`: o gateway desistiu de cobrar (fim das retentativas); acesso termina já. */
-  | { type: 'subscription.canceled'; providerSubscriptionId: string; at: Date; exhausted: boolean }
+  /**
+   * `exhausted`: o gateway desistiu de cobrar (fim das retentativas); acesso termina já.
+   * `stillOpen`: o gateway deixou a assinatura aberta sem pagamento (Stripe: `unpaid`, `paused`); o core manda cancelar.
+   */
+  | { type: 'subscription.canceled'; providerSubscriptionId: string; at: Date; exhausted: boolean; stillOpen?: boolean }
   /** Estorno ou chargeback: acesso termina já. O gateway diz o checkout (AbacatePay) ou a assinatura (Stripe). */
   | { type: 'payment.reversed'; providerCheckoutId: string | null; providerSubscriptionId?: string | null; at: Date; reason: 'refund' | 'dispute' }
   | { type: 'ignored' };
@@ -159,6 +162,11 @@ export type Provider = {
    * assinatura viva até o fim do período pago; sem ele (troca de plano, estorno), encerra já.
    */
   cancel(providerSubscriptionId: string, opts?: { atPeriodEnd?: boolean }): Promise<void>;
+  /**
+   * Invalida um checkout aberto e ainda não pago (a pessoa abriu outro). Sem isso o link antigo continua
+   * pagável e vira segunda cobrança. Pode lançar se o checkout já foi concluído: o core segue.
+   */
+  expireCheckout?(checkoutId: string): Promise<void>;
   portal(input: { customerId: string; checkoutId: string; returnUrl: string }): Promise<{ url: string }>;
   /** Lança `WebhookError` se o segredo ou a assinatura não batem. Pode ir à API (ex.: achar a assinatura de um estorno). */
   parseWebhook(input: WebhookInput): ParsedWebhook | Promise<ParsedWebhook>;
