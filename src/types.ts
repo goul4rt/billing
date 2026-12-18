@@ -191,7 +191,7 @@ export type Store = {
   catalog?: CatalogStore;
 };
 
-export type SubscriptionFilter = { status?: Status[]; referenceId?: string; plan?: string; limit?: number; offset?: number };
+export type SubscriptionFilter = { status?: Status[]; referenceId?: string; plan?: string; /** Quem pagou (para a pessoa achar as próprias). */ buyerId?: string; limit?: number; offset?: number };
 
 export type CatalogStore = {
   listPlans(): Promise<Plan[]>;

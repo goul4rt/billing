@@ -207,8 +207,9 @@ export function sqlStore(db: SqlExecutor): Store {
         `SELECT * FROM billing.subscriptions
          WHERE ($1::jsonb IS NULL OR status IN (SELECT jsonb_array_elements_text($1::jsonb)))
            AND ($2::text IS NULL OR reference_id = $2::text) AND ($3::text IS NULL OR plan = $3::text)
+           AND ($6::text IS NULL OR buyer_id = $6::text)
          ORDER BY created_at DESC LIMIT $4::int OFFSET $5::int`,
-        [f.status?.length ? JSON.stringify(f.status) : null, f.referenceId ?? null, f.plan ?? null, Math.min(f.limit ?? 50, 500), f.offset ?? 0],
+        [f.status?.length ? JSON.stringify(f.status) : null, f.referenceId ?? null, f.plan ?? null, Math.min(f.limit ?? 50, 500), f.offset ?? 0, f.buyerId ?? null],
       );
       return rows.map(assinatura);
     },

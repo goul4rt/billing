@@ -21,7 +21,7 @@ export function memoryStore(): Store & { rows: Subscription[] } {
     deleteOverride: async (ref, f) => void overrides.delete(`${ref}\0${f}`),
     listSubscriptions: async (f) =>
       rows
-        .filter((s) => (!f.status?.length || f.status.includes(s.status)) && (!f.referenceId || s.referenceId === f.referenceId) && (!f.plan || s.plan === f.plan))
+        .filter((s) => (!f.status?.length || f.status.includes(s.status)) && (!f.referenceId || s.referenceId === f.referenceId) && (!f.plan || s.plan === f.plan) && (!f.buyerId || s.buyerId === f.buyerId))
         .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
         .slice(f.offset ?? 0, (f.offset ?? 0) + (f.limit ?? 50))
         .map((x) => ({ ...x })),

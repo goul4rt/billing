@@ -163,3 +163,15 @@ test('troca de plano durante o teste do gateway: os dias de teste não viram cr�
   await ativar(r2.subscriptionId, 'sub_2', new Date('2026-03-02T12:00:00Z'));
   assert.equal((await billing.entitlements('ws1')).subscription!.periodEnd!.toISOString(), '2026-04-02T12:00:00.000Z', 'um mês, sem os 6 dias de teste que sobravam');
 });
+
+test('assinaturas de quem pagou: o filtro por comprador não traz as dos outros', async () => {
+  const { billing, ativar } = await montar();
+  const outro = { id: 'ws2', email: 'outro@x.test' };
+  const r1 = await billing.upgrade({ user, plan: 'essencial', ...URLS });
+  const r2 = await billing.upgrade({ user: outro, plan: 'completo', ...URLS });
+  await ativar(r1.subscriptionId, 'sub_1');
+  await ativar(r2.subscriptionId, 'sub_2');
+  const minhas = await billing.admin.listSubscriptions({ buyerId: 'ws1', status: ['active'] });
+  assert.deepEqual(minhas.map((s) => s.id), [r1.subscriptionId]);
+  assert.equal((await billing.admin.listSubscriptions({ buyerId: 'ninguem' })).length, 0);
+});
