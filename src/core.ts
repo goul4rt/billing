@@ -65,12 +65,12 @@ export function addInterval(d: Date, interval: Interval): Date {
   return r;
 }
 
-/** A regra de acesso inteira mora aqui (e em `accessSql`, que espelha esta). */
 /** Já teve o teste grátis do gateway (o teste dado pelo app, provider 'trial', não conta). */
 export function hadGatewayTrial(todas: Pick<Subscription, 'trialStart' | 'provider'>[], providerId: string): boolean {
   return todas.some((s) => s.trialStart && s.provider === providerId);
 }
 
+/** A regra de acesso inteira mora aqui (e em `accessSql`, que espelha esta). */
 export function hasAccess(s: Subscription, now: Date): boolean {
   if (VIVAS.has(s.status)) return !GRANT_PROVIDERS.has(s.provider) || s.periodEnd === null || s.periodEnd > now;
   // cancelada (pela pessoa ou pelo gateway) mantém o que já foi pago
