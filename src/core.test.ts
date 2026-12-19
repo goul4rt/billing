@@ -95,6 +95,16 @@ test('teste grátis só uma vez por pessoa', async () => {
   assert.deepEqual(precos, ['price_mensal_month_2990'], 'segunda vez vai para o preço sem teste');
 });
 
+test('teste dado pelo admin (grant) não gasta o teste grátis do gateway', async () => {
+  const { billing } = montar();
+  await billing.grant({ referenceId: 'u1', plan: 'mensal', kind: 'trial', until: new Date('2026-02-07T12:00:00Z') });
+  const precos: string[] = [];
+  const original = billing.provider.ensurePrice;
+  billing.provider.ensurePrice = async (...args) => { const id = await original(...args); precos.push(id); return id; };
+  await billing.upgrade({ user, plan: 'mensal', ...URLS });
+  assert.deepEqual(precos, ['price_mensal_month_trial7_2990'], 'o checkout ainda leva os 7 dias');
+});
+
 test('falha de cobrança mantém acesso; esgotar retentativas corta na hora', async () => {
   const { billing, enviar } = montar();
   const { subscriptionId } = await billing.upgrade({ user, plan: 'mensal', ...URLS });
