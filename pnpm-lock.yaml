@@ -14,6 +14,9 @@ importers:
       fastify:
         specifier: ^5.6.1
         version: 5.12.8
+      postgres:
+        specifier: ^3.4.11
+        version: 3.4.11
       typescript:
         specifier: ^5.9.3
         version: 5.9.3
@@ -130,6 +133,10 @@ packages:
   pino@10.4.0:
     resolution: {integrity: sha512-bk1ZMTwG/Vymx+zPoa28MhNzucFvXJWp3csrSuxuHPSMeUettaCoQ5Jvg07mtC4JGNpcfTwz41oVCnNgBK9+vA==}
     hasBin: true
+
+  postgres@3.4.11:
+    resolution: {integrity: sha512-Nq+91BoO4YpEuINyPO+Vq61gyZSqLnhYxxlmTM4yFnJNljC8awbwLlIfUyWlLFLb05Vkx3pPfv6FSvCu/CA2CA==}
+    engines: {node: '>=12'}
 
   process-warning@5.1.1:
     resolution: {integrity: sha512-oCkNVj4OKnKEcocVBcDfiIugN1/cE6rgfT3nCtzeqZPA8+rIxMaQ0xXzIkGP8Gj2qUaP1UR7uhJ1VD8lUCpzCg==}
@@ -339,6 +346,8 @@ snapshots:
       safe-stable-stringify: 2.5.0
       sonic-boom: 4.2.1
       thread-stream: 4.2.1
+
+  postgres@3.4.11: {}
 
   process-warning@5.1.1: {}
 

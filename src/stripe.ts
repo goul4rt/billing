@@ -87,10 +87,17 @@ export function translateStripeEvent(type: string, o: any, previous: any, at: Da
       // a primeira fatura (subscription_create) é a própria ativação. Renova o ciclo e a cobrança de quando o
       // teste acaba antes da hora (portal, trial_end=now), que vem como subscription_update com valor.
       const sub = assinaturaDaFatura(o);
-      const renova = o.billing_reason === 'subscription_cycle' || (o.billing_reason === 'subscription_update' && o.amount_paid > 0);
-      if (!sub || !renova) return { type: 'ignored' };
+      if (!sub) return { type: 'ignored' };
+      const pago = typeof o.amount_paid === 'number' && o.amount_paid > 0 && typeof o.id === 'string' ? { id: o.id, amount: o.amount_paid } : null;
+      const quando = seg(o.status_transitions?.paid_at) ?? at;
+      const renova = o.billing_reason === 'subscription_cycle' || (o.billing_reason === 'subscription_update' && pago);
+      if (!renova) {
+        // primeira fatura (e outras cobranças da assinatura): só o registro do pagamento; a ativação vem da assinatura
+        const meta = o.parent?.subscription_details?.metadata;
+        return pago ? { type: 'payment.succeeded', providerSubscriptionId: sub, externalId: typeof meta?.subscriptionId === 'string' ? meta.subscriptionId : null, at: quando, payment: pago } : { type: 'ignored' };
+      }
       const fins = (o.lines?.data ?? []).map((l: any) => l?.period?.end).filter((x: unknown) => typeof x === 'number');
-      return { type: 'subscription.renewed', providerSubscriptionId: sub, at: seg(o.status_transitions?.paid_at) ?? at, periodEnd: fins.length ? seg(Math.max(...fins)) : null };
+      return { type: 'subscription.renewed', providerSubscriptionId: sub, at: quando, periodEnd: fins.length ? seg(Math.max(...fins)) : null, ...(pago ? { payment: pago } : {}) };
     }
     case 'invoice.payment_failed': {
       const sub = assinaturaDaFatura(o);
@@ -162,7 +169,7 @@ export function stripe(o: StripeOptions): Provider {
   }
 
   /** Estorno, contestação: PaymentIntent -> faturas pagas -> assinatura (o caminho que a doc da Stripe recomenda). */
-  async function assinaturaDoPagamento(paymentIntent: string | null, charge: string | null): Promise<string | null> {
+  async function assinaturaDoPagamento(paymentIntent: string | null, charge: string | null): Promise<{ sub: string; invoice: string } | null> {
     let pi = paymentIntent;
     if (!pi && charge) pi = id((await api('GET', `/v1/charges/${encodeURIComponent(charge)}`)).payment_intent);
     if (!pi) return null;
@@ -175,7 +182,7 @@ export function stripe(o: StripeOptions): Provider {
         const inv = id(p.invoice);
         if (!inv) continue;
         const sub = assinaturaDaFatura(await api('GET', `/v1/invoices/${encodeURIComponent(inv)}`));
-        if (sub) return sub;
+        if (sub) return { sub, invoice: inv };
       }
       if (!l.has_more || !l.data.length) return null;
       depois = (l.data.at(-1) as any)?.id;
@@ -285,10 +292,18 @@ export function stripe(o: StripeOptions): Provider {
       const at = seg(corpo.created) ?? now();
       let event: BillingEvent;
       if (corpo.type === 'charge.refunded' || corpo.type === 'charge.dispute.closed') {
-        // estorno total ou contestação perdida cortam o acesso; parcial e contestação aberta ficam para o app (onEvent)
-        const corta = corpo.type === 'charge.refunded' ? obj?.refunded === true || (obj?.amount > 0 && obj?.amount_refunded >= obj?.amount) : obj?.status === 'lost';
-        const sub = corta ? await assinaturaDoPagamento(id(obj?.payment_intent), corpo.type === 'charge.refunded' ? obj?.id ?? null : id(obj?.charge)) : null;
-        event = sub ? { type: 'payment.reversed', providerCheckoutId: null, providerSubscriptionId: sub, at, reason: corpo.type === 'charge.refunded' ? 'refund' : 'dispute' } : { type: 'ignored' };
+        // estorno total ou contestação perdida cortam o acesso; o parcial só entra no histórico; contestação aberta ou
+        // ganha fica para o app (onEvent)
+        const reembolso = corpo.type === 'charge.refunded';
+        const corta = reembolso ? obj?.refunded === true || (obj?.amount > 0 && obj?.amount_refunded >= obj?.amount) : obj?.status === 'lost';
+        const vale = corta || (reembolso && obj?.amount_refunded > 0);
+        const achado = vale ? await assinaturaDoPagamento(id(obj?.payment_intent), reembolso ? obj?.id ?? null : id(obj?.charge)) : null;
+        // reembolso: o total estornado até agora; contestação perdida: sem total (o valor dela não conta reembolso
+        // anterior), e o core estorna o que sobrou do pagamento
+        const valor = reembolso ? obj?.amount_refunded : null;
+        event = achado
+          ? { type: 'payment.reversed', providerCheckoutId: null, providerSubscriptionId: achado.sub, at, reason: reembolso ? 'refund' : 'dispute', partial: !corta, providerPaymentId: achado.invoice, amount: typeof valor === 'number' ? valor : null }
+          : { type: 'ignored' };
       } else {
         event = translateStripeEvent(corpo.type, obj, corpo.data?.previous_attributes, at);
       }

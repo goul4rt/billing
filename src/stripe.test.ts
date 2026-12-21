@@ -101,14 +101,17 @@ test('cancelar ou desfazer pelo portal (cancel_at_period_end ou cancel_at) vira 
   assert.equal(translateStripeEvent('customer.subscription.updated', sub, { default_payment_method: 'pm_1' }, AGORA).type, 'ignored', 'trocar cartão não mexe no cancelamento');
 });
 
-test('fatura de ciclo paga renova até o fim do período que a Stripe cobrou; a primeira fatura não', () => {
+test('fatura de ciclo paga renova até o fim do período que a Stripe cobrou e leva o valor; a primeira fatura só registra o pagamento', () => {
   const inv = {
     id: 'in_1', billing_reason: 'subscription_cycle', amount_paid: 1990, status_transitions: { paid_at: 1800000000 },
     parent: { type: 'subscription_details', subscription_details: { subscription: 'sub_1' } },
     lines: { data: [{ period: { start: 1800000000, end: 1802592000 } }] },
   };
-  assert.deepEqual(translateStripeEvent('invoice.paid', inv, undefined, AGORA), { type: 'subscription.renewed', providerSubscriptionId: 'sub_1', at: new Date(1800000000 * 1000), periodEnd: new Date(1802592000 * 1000) });
-  assert.equal(translateStripeEvent('invoice.paid', { ...inv, billing_reason: 'subscription_create' }, undefined, AGORA).type, 'ignored');
+  assert.deepEqual(translateStripeEvent('invoice.paid', inv, undefined, AGORA), { type: 'subscription.renewed', providerSubscriptionId: 'sub_1', at: new Date(1800000000 * 1000), periodEnd: new Date(1802592000 * 1000), payment: { id: 'in_1', amount: 1990 } });
+  // a primeira fatura chega às vezes antes da assinatura: leva o id do app (metadata da assinatura copiada na fatura)
+  const primeira = { ...inv, billing_reason: 'subscription_create', parent: { type: 'subscription_details', subscription_details: { subscription: 'sub_1', metadata: { subscriptionId: 'uuid-app' } } } };
+  assert.deepEqual(translateStripeEvent('invoice.paid', primeira, undefined, AGORA), { type: 'payment.succeeded', providerSubscriptionId: 'sub_1', externalId: 'uuid-app', at: new Date(1800000000 * 1000), payment: { id: 'in_1', amount: 1990 } });
+  assert.equal(translateStripeEvent('invoice.paid', { ...primeira, amount_paid: 0 }, undefined, AGORA).type, 'ignored', 'fatura do teste (zero) não é pagamento');
   assert.equal(translateStripeEvent('invoice.paid', { ...inv, parent: null }, undefined, AGORA).type, 'ignored', 'fatura avulsa não é da assinatura');
   // teste encerrado antes da hora (portal ou trial_end=now): a cobrança vem como subscription_update
   const fimDoTeste = translateStripeEvent('invoice.paid', { ...inv, billing_reason: 'subscription_update' }, undefined, AGORA);
@@ -125,7 +128,7 @@ test('cobrança falhou e assinatura encerrada (fim das tentativas = acesso acaba
   assert.equal(ev.type === 'subscription.canceled' && ev.exhausted, false);
 });
 
-test('reembolso total e contestação perdida acham a assinatura pelo PaymentIntent; parcial e aberta não cortam', async () => {
+test('reembolso e contestação perdida acham a assinatura e a fatura pelo PaymentIntent, com o valor; parcial não corta; ganha é ignorada', async () => {
   const rotas = {
     'GET /v1/invoice_payments': (_c: Chamada, q: URLSearchParams) => {
       assert.equal(q.get('payment[type]'), 'payment_intent');
@@ -139,14 +142,14 @@ test('reembolso total e contestação perdida acham a assinatura pelo PaymentInt
   const { p } = adaptador(rotas);
   const total = evento('charge.refunded', { id: 'ch_1', amount: 1990, amount_refunded: 1990, refunded: true, payment_intent: 'pi_1' });
   const r = await p.parseWebhook({ rawBody: total, headers: { 'stripe-signature': assinar(total) }, query: {} });
-  assert.deepEqual(r.event, { type: 'payment.reversed', providerCheckoutId: null, providerSubscriptionId: 'sub_9', at: AGORA, reason: 'refund' });
+  assert.deepEqual(r.event, { type: 'payment.reversed', providerCheckoutId: null, providerSubscriptionId: 'sub_9', at: AGORA, reason: 'refund', partial: false, providerPaymentId: 'in_9', amount: 1990 });
 
   const parcial = evento('charge.refunded', { id: 'ch_1', amount: 1990, amount_refunded: 500, refunded: false, payment_intent: 'pi_1' });
-  assert.equal((await p.parseWebhook({ rawBody: parcial, headers: { 'stripe-signature': assinar(parcial) }, query: {} })).event.type, 'ignored');
+  assert.deepEqual((await p.parseWebhook({ rawBody: parcial, headers: { 'stripe-signature': assinar(parcial) }, query: {} })).event, { type: 'payment.reversed', providerCheckoutId: null, providerSubscriptionId: 'sub_9', at: AGORA, reason: 'refund', partial: true, providerPaymentId: 'in_9', amount: 500 });
 
-  const perdida = evento('charge.dispute.closed', { id: 'dp_1', status: 'lost', charge: 'ch_2', payment_intent: null });
+  const perdida = evento('charge.dispute.closed', { id: 'dp_1', status: 'lost', amount: 1990, charge: 'ch_2', payment_intent: null });
   const d = await p.parseWebhook({ rawBody: perdida, headers: { 'stripe-signature': assinar(perdida) }, query: {} });
-  assert.deepEqual(d.event, { type: 'payment.reversed', providerCheckoutId: null, providerSubscriptionId: 'sub_9', at: AGORA, reason: 'dispute' });
+  assert.deepEqual(d.event, { type: 'payment.reversed', providerCheckoutId: null, providerSubscriptionId: 'sub_9', at: AGORA, reason: 'dispute', partial: false, providerPaymentId: 'in_9', amount: null });
 
   const ganha = evento('charge.dispute.closed', { id: 'dp_1', status: 'won', charge: 'ch_2', payment_intent: 'pi_1' });
   assert.equal((await p.parseWebhook({ rawBody: ganha, headers: { 'stripe-signature': assinar(ganha) }, query: {} })).event.type, 'ignored');

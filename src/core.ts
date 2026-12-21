@@ -18,6 +18,7 @@ import {
   type SubscriptionFilter,
   type WebhookInput,
 } from './types.ts';
+import { createPartners, type PartnerOptions } from './partners.ts';
 
 export type User = { id: string; email: string; name?: string | null; taxId?: string | null; cellphone?: string | null };
 
@@ -35,6 +36,8 @@ export type BillingOptions = {
   authorizeReference?(ctx: { user: User; referenceId: string; action: Action }): Promise<boolean> | boolean;
   now?: () => Date;
   log?: (msg: string, extra?: Record<string, unknown>) => void;
+  /** Revendedoras (vínculo, comissão, teste dado por elas). Os pagamentos são registrados com ou sem isto, se o store tiver `partners`. */
+  partners?: PartnerOptions;
 };
 
 /** Concedidas pelo app, sem gateway: o acesso termina em `periodEnd` (sem ele, não termina). */
@@ -160,7 +163,7 @@ export function createBilling(o: BillingOptions) {
   }
 
   /** Preço final de `plan` para `referenceId`, com o cupom validado. Lança o motivo se o cupom não vale. */
-  async function cotar(referenceId: string, pl: Plan, annual: boolean, code: string | null | undefined) {
+  async function cotar(referenceId: string, pl: Plan, annual: boolean, code: string | null | undefined, buyerId: string | null = null) {
     const base: Price = annual && pl.annual ? pl.annual : pl.price;
     if (!code) return { price: base, original: base, coupon: null as Coupon | null };
     const c = await catalogo().getCoupon(normalizeCouponCode(code));
@@ -171,6 +174,7 @@ export function createBilling(o: BillingOptions) {
     if (c.plans && !c.plans.includes(pl.name)) throw new BillingError('coupon_not_for_plan', 400);
     if (c.maxRedemptions !== null && (await catalogo().couponUses(c.code)) >= c.maxRedemptions) throw new BillingError('coupon_exhausted', 400);
     if ((await catalogo().couponUses(c.code, referenceId)) > 0) throw new BillingError('coupon_already_used', 400);
+    await parceiras.checkCoupon(c, buyerId);
     const amount = applyCoupon(base.amount, c);
     if (amount < MIN_AMOUNT) throw new BillingError('coupon_too_large', 400);
     return { price: { amount, interval: base.interval } as Price, original: base, coupon: c };
@@ -179,16 +183,42 @@ export function createBilling(o: BillingOptions) {
   type Aplicado = { s: Subscription; antes: Subscription; replaced?: Subscription[] };
   /** Assinatura criada no gateway por um checkout que não vale mais: não dá acesso e é cancelada lá. */
   type Orfa = { orfa: string; s: Subscription };
+  /** Só registrou um pagamento ou estorno parcial: nada muda no acesso nem no gateway. */
+  type Registrado = { registrado: Subscription };
 
-  async function aplicar(store: Store, ev: BillingEvent): Promise<Aplicado | Orfa | null> {
+  async function aplicar(store: Store, ev: BillingEvent): Promise<Aplicado | Orfa | Registrado | null> {
     const p = o.provider.id;
     if (ev.type === 'ignored') return null;
 
     if (ev.type === 'payment.reversed') {
       const s = (ev.providerCheckoutId ? await store.byProviderCheckout(p, ev.providerCheckoutId) : null)
         ?? (ev.providerSubscriptionId ? await store.byProviderSubscription(p, ev.providerSubscriptionId) : null);
-      if (!s) return null;
+      // sem total (contestação perdida): estorna o que sobrou do pagamento
+      const total = ev.amount ?? (ev.partial ? undefined : null);
+      if (!s) {
+        // pagamento de um checkout órfão (a assinatura do gateway nunca foi ligada a uma linha): só o histórico
+        const pago = ev.providerPaymentId && store.partners
+          ? (await store.partners.listPayments({ provider: p, providerPaymentId: ev.providerPaymentId })).find((x) => x.kind === 'payment')
+          : undefined;
+        const dona = pago ? await store.byId(pago.subscriptionId) : null;
+        if (!dona || total === undefined) return null;
+        await store.lockReference(dona.referenceId);
+        await parceiras.recordReversal(store, p, ev.providerPaymentId!, total, ev.at);
+        return { registrado: dona };
+      }
+      await store.lockReference(s.referenceId);
+      if (ev.providerPaymentId && total !== undefined) await parceiras.recordReversal(store, p, ev.providerPaymentId, total, ev.at);
+      // parcial: fica no histórico, o acesso segue
+      if (ev.partial) return { registrado: s };
       return { antes: s, s: await store.update(s.id, { status: 'canceled', endedAt: ev.at, periodEnd: ev.at, canceledAt: s.canceledAt ?? ev.at }) };
+    }
+
+    if (ev.type === 'payment.succeeded') {
+      const s = (await store.byProviderSubscription(p, ev.providerSubscriptionId)) ?? (ev.externalId ? await store.byId(ev.externalId) : null);
+      if (!s) return null;
+      await store.lockReference(s.referenceId); // contra o aceite de um link ao mesmo tempo
+      await parceiras.recordPayment(store, s, ev.payment, ev.at);
+      return { registrado: s };
     }
 
     if (ev.type === 'subscription.activated') {
@@ -256,6 +286,11 @@ export function createBilling(o: BillingOptions) {
     if (!s) return null;
 
     if (ev.type === 'subscription.renewed') {
+      // o dinheiro entrou mesmo se a assinatura já estava encerrada (o estorno, se houver, entra depois)
+      if (ev.payment) {
+        await store.lockReference(s.referenceId);
+        await parceiras.recordPayment(store, s, ev.payment, ev.at);
+      }
       // encerrada por troca de plano ou estorno e o gateway cobrou de novo: não reabre (o handler cancela outra vez)
       if (s.status === 'canceled' && s.endedAt && s.endedAt <= ev.at) return { antes: s, s };
       // renova a partir do fim do período pago (ou de agora, se a cobrança atrasou além dele)
@@ -330,6 +365,38 @@ export function createBilling(o: BillingOptions) {
       overrides,
     };
   }
+
+  function concedida(store: Store, input: { referenceId: string; plan: string; kind: 'trial' | 'courtesy'; until: Date | null }) {
+    const t = now();
+    return store.insert({
+      id: randomUUID(), referenceId: input.referenceId, plan: input.plan.toLowerCase(), annual: false,
+      status: input.kind === 'trial' ? 'trialing' : 'active', provider: input.kind,
+      providerCustomerId: null, providerSubscriptionId: null, providerCheckoutId: null,
+      periodStart: t, periodEnd: input.until, cancelAtPeriodEnd: false, canceledAt: null, endedAt: null,
+      trialStart: input.kind === 'trial' ? t : null, trialEnd: input.kind === 'trial' ? input.until : null,
+      amount: 0, interval: null, coupon: null, buyerId: null,
+    });
+  }
+
+  async function salvarCupom(c: Omit<Coupon, 'createdAt'>) {
+    const v = validarCupom(c);
+    // editar pelo admin sem dizer a dona mantém a dona
+    const partnerId = c.partnerId !== undefined ? c.partnerId : ((await catalogo().getCoupon(v.code))?.partnerId ?? null);
+    const r = { ...v, partnerId };
+    await catalogo().saveCoupon(r);
+    return r;
+  }
+
+  const parceiras = createPartners({
+    store: o.store,
+    now,
+    options: o.partners ?? {},
+    hasAccess,
+    isGrant: (provider) => GRANT_PROVIDERS.has(provider),
+    insertGrant: concedida,
+    planExists: async (name) => (await achar(name)) !== null,
+    saveCoupon: salvarCupom,
+  });
 
   function validarPlano(p: Plan): Plan {
     const name = p.name?.trim().toLowerCase();
@@ -416,7 +483,7 @@ export function createBilling(o: BillingOptions) {
         const t = now();
         const igual = todas.find((s) => hasAccess(s, t) && !s.cancelAtPeriodEnd && s.provider === o.provider.id && s.plan === pl.name && s.annual === Boolean(input.annual));
         if (igual) throw new BillingError('already_subscribed', 409);
-        const { price, coupon } = await cotar(ref, pl, Boolean(input.annual), input.coupon);
+        const { price, coupon } = await cotar(ref, pl, Boolean(input.annual), input.coupon, input.user.id);
         const troca = todas.some((s) => hasAccess(s, t) && s.provider === o.provider.id);
         // um teste grátis do gateway por referência, em qualquer plano; nunca na troca nem com cupom (o gateway recusa).
         // Teste dado pelo app (grant) não conta: é cortesia de quem vende, não o teste do gateway.
@@ -491,17 +558,9 @@ export function createBilling(o: BillingOptions) {
     async grant(input: { referenceId: string; plan: string; kind: 'trial' | 'courtesy'; until: Date | null }) {
       await plano(input.plan);
       if (input.kind === 'trial' && !input.until) throw new BillingError('trial_needs_end', 400);
-      const t = now();
       return o.store.transaction(async (store) => {
         await store.lockReference(input.referenceId);
-        return store.insert({
-          id: randomUUID(), referenceId: input.referenceId, plan: input.plan.toLowerCase(), annual: false,
-          status: input.kind === 'trial' ? 'trialing' : 'active', provider: input.kind,
-          providerCustomerId: null, providerSubscriptionId: null, providerCheckoutId: null,
-          periodStart: t, periodEnd: input.until, cancelAtPeriodEnd: false, canceledAt: null, endedAt: null,
-          trialStart: input.kind === 'trial' ? t : null, trialEnd: input.kind === 'trial' ? input.until : null,
-          amount: 0, interval: null, coupon: null, buyerId: null,
-        });
+        return concedida(store, input);
       });
     },
 
@@ -537,6 +596,7 @@ export function createBilling(o: BillingOptions) {
       });
       if (r === 'duplicate') return { duplicate: true };
       await o.hooks?.onEvent?.({ name: w.name, payload: w.payload });
+      if (r && 'registrado' in r) return { duplicate: false, subscriptionId: r.registrado.id };
       if (r && 'orfa' in r) {
         // se houve cobrança (sem teste), o valor fica para estornar à mão: o log leva os dois ids
         log('billing.orphan_activation', { subscriptionId: r.s.id, referenceId: r.s.referenceId, providerSubscriptionId: r.orfa });
@@ -557,19 +617,21 @@ export function createBilling(o: BillingOptions) {
       return { duplicate: false, subscriptionId: r?.s.id ?? null };
     },
 
-    /** Painel: catálogo, cupons, overrides e assinaturas. Exige `store.catalog`. Autorize antes de chamar. */
+    /** Vínculo com revendedora, do lado do dono da referência (o app confere quem manda nela). */
+    referrals: parceiras.referrals,
+    /** Área da revendedora: o app passa o id do usuário dela. */
+    partners: parceiras.partners,
+
+    /** Painel: catálogo, cupons, overrides, assinaturas e revendedoras. Exige `store.catalog`. Autorize antes de chamar. */
     admin: {
+      ...parceiras.admin,
       async savePlan(p: Plan) {
         const v = validarPlano(p);
         await catalogo().savePlan(v);
         return v;
       },
       listCoupons: () => catalogo().listCoupons(),
-      async saveCoupon(c: Omit<Coupon, 'createdAt'>) {
-        const v = validarCupom(c);
-        await catalogo().saveCoupon(v);
-        return v;
-      },
+      saveCoupon: salvarCupom,
       couponUses: (code: string) => catalogo().couponUses(normalizeCouponCode(code)),
       listOverrides: (referenceId: string) => catalogo().listOverrides(referenceId),
       async setOverride(input: { referenceId: string; feature: string; value: FeatureValue; expiresAt?: Date | null; note?: string | null }): Promise<Omit<Override, 'createdAt'>> {

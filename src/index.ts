@@ -1,5 +1,6 @@
 export * from './types.ts';
 export { createBilling, hasAccess, hadGatewayTrial, addInterval, applyCoupon, normalizeCouponCode, GRANT_PROVIDERS, MIN_AMOUNT, type Billing, type BillingOptions, type Entitlements, type User } from './core.ts';
+export { normalizePartnerCode, type PartnerOptions, type PartnerInput, type ClientStatus } from './partners.ts';
 export { abacatepay, traduzir as translateAbacatePayEvent, type AbacatePayOptions } from './abacatepay.ts';
 export { stripe, translateStripeEvent, encodeForm, STRIPE_API_VERSION, type StripeOptions } from './stripe.ts';
 export { sqlStore, fromPrisma, fromPostgresJs, accessSql, type SqlExecutor } from './sql.ts';

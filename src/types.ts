@@ -100,6 +100,8 @@ export type Coupon = {
   expiresAt: Date | null;
   active: boolean;
   notes: string | null;
+  /** Cupom de uma revendedora: quem paga com ele, sem vínculo e sem nunca ter pago, vira cliente dela. */
+  partnerId?: string | null;
   createdAt: Date;
 };
 
@@ -115,11 +117,129 @@ export type Override = {
 
 export type Customer = { referenceId: string; email: string; name?: string | null; taxId?: string | null; cellphone?: string | null };
 
+/** Cobrança dita pelo gateway: o id do pagamento lá (fatura) e o valor em centavos. */
+export type PaymentInfo = { id: string; amount: number };
+
+/** Pagamento recebido ou estorno, um por cobrança do gateway. É o histórico de cobrança e a base da comissão. */
+export type Payment = {
+  id: string;
+  referenceId: string;
+  subscriptionId: string;
+  provider: string;
+  /** Id da cobrança no gateway (fatura). O estorno leva o id do pagamento que ele estorna. */
+  providerPaymentId: string;
+  kind: 'payment' | 'reversal';
+  /** Centavos, sempre positivo (o tipo diz o sinal). */
+  amount: number;
+  at: Date;
+  createdAt: Date;
+};
+
+/** Revendedora (parceira): traz referências e ganha comissão sobre o que elas pagam. Cadastrada pelo admin. */
+export type Partner = {
+  id: string;
+  /** Id do usuário no app (no Delfus, o Discord id). Ela não pode indicar a si mesma. */
+  userId: string;
+  name: string;
+  /** Código do link, maiúsculas (3 a 32 de A-Z, 0-9, _ e -). */
+  code: string;
+  /** Comissão em pontos-base (3000 = 30%). Mudar vale para os pagamentos seguintes. */
+  commissionBps: number;
+  /** Maior desconto (%) dos cupons que ela mesma cria. */
+  maxCouponPercent: number;
+  /** Testes que ela pode dar em 30 dias corridos. */
+  trialQuota: number;
+  active: boolean;
+  endedAt: Date | null;
+  /** Desligada com "encerrar comissões": pagamentos daqui em diante não geram comissão. */
+  commissionsEndedAt: Date | null;
+  createdAt: Date;
+};
+
+/** Vínculo de uma referência com uma revendedora. Uma referência tem no máximo um vivo (`endedAt` nulo). */
+export type Referral = {
+  id: string;
+  referenceId: string;
+  partnerId: string;
+  source: 'link' | 'coupon' | 'admin';
+  /** Quem aceitou (link), quem pagou (cupom) ou o admin. */
+  acceptedBy: string;
+  acceptedAt: Date;
+  /** O dono deixou a revendedora ver a referência (o que "ver" mostra é do app). */
+  viewAccess: boolean;
+  viewAccessChangedAt: Date | null;
+  /** Desfeito pelo admin: não gera mais comissão, e a referência pode ser vinculada de novo. */
+  endedAt: Date | null;
+};
+
+/** Lançamento de comissão: positivo por pagamento, negativo por estorno. */
+export type Commission = {
+  id: string;
+  partnerId: string;
+  referenceId: string;
+  paymentId: string;
+  /** Centavos, com sinal. */
+  amount: number;
+  /** Taxa usada, congelada no lançamento. */
+  bps: number;
+  /** A partir de quando entra num repasse (pagamento + prazo de estorno; estorno, na hora). */
+  availableAt: Date;
+  payoutId: string | null;
+  createdAt: Date;
+};
+
+/** Repasse feito pelo admin (Pix, transferência): junta os lançamentos disponíveis. */
+export type Payout = {
+  id: string;
+  partnerId: string;
+  amount: number;
+  paidAt: Date;
+  note: string | null;
+  createdAt: Date;
+};
+
+/** Teste dado por uma revendedora (um por referência, para sempre). */
+export type PartnerTrial = { referenceId: string; partnerId: string; subscriptionId: string; at: Date };
+
+export type PartnerStore = {
+  insertPayment(p: Omit<Payment, 'createdAt'>): Promise<void>;
+  /** Pagamentos e estornos, mais antigos primeiro. */
+  listPayments(f: { referenceIds?: string[]; providerPaymentId?: string; provider?: string }): Promise<Payment[]>;
+
+  savePartner(p: Omit<Partner, 'createdAt'>): Promise<void>;
+  getPartner(id: string): Promise<Partner | null>;
+  partnerByCode(code: string): Promise<Partner | null>;
+  /** A ativa daquele usuário (a desligada só por `listPartners`). */
+  partnerByUser(userId: string): Promise<Partner | null>;
+  listPartners(): Promise<Partner[]>;
+
+  insertReferral(r: Referral): Promise<void>;
+  updateReferral(id: string, patch: Partial<Pick<Referral, 'viewAccess' | 'viewAccessChangedAt' | 'endedAt'>>): Promise<void>;
+  /** O vínculo vivo da referência. */
+  activeReferral(referenceId: string): Promise<Referral | null>;
+  /** Vivos e desfeitos, mais novos primeiro. */
+  listReferrals(f: { partnerId?: string; referenceId?: string }): Promise<Referral[]>;
+
+  insertCommission(c: Omit<Commission, 'createdAt'>): Promise<void>;
+  listCommissions(f: { partnerId?: string; paymentId?: string }): Promise<Commission[]>;
+  insertPayout(p: Omit<Payout, 'createdAt'>, commissionIds: string[]): Promise<void>;
+  listPayouts(partnerId: string): Promise<Payout[]>;
+
+  insertPartnerTrial(t: PartnerTrial): Promise<void>;
+  partnerTrial(referenceId: string): Promise<PartnerTrial | null>;
+  countPartnerTrials(partnerId: string, since: Date): Promise<number>;
+};
+
 /** Evento do gateway já traduzido. O adaptador só traduz; quem decide o estado é o core. */
 export type BillingEvent =
   | { type: 'subscription.activated'; providerSubscriptionId: string; providerCheckoutId: string | null; providerCustomerId: string | null; externalId: string | null; at: Date; trialEnd: Date | null }
   /** `periodEnd`: fim do período que o gateway acabou de cobrar, quando ele diz (Stripe). Sem ele, o core soma o intervalo. */
-  | { type: 'subscription.renewed'; providerSubscriptionId: string; at: Date; periodEnd?: Date | null }
+  | { type: 'subscription.renewed'; providerSubscriptionId: string; at: Date; periodEnd?: Date | null; /** O que foi cobrado nesta renovação, quando o gateway diz. */ payment?: PaymentInfo | null }
+  /**
+   * Cobrança que não é renovação (primeira fatura, fim antecipado do teste): só registra o pagamento, sem mexer
+   * no estado. `externalId` acha a assinatura quando o pagamento chega antes da ativação.
+   */
+  | { type: 'payment.succeeded'; providerSubscriptionId: string; externalId?: string | null; at: Date; payment: PaymentInfo }
   /** Cancelamento no fim do período marcado (ou desfeito) fora do app, ex.: portal do gateway. */
   | { type: 'subscription.cancel_scheduled'; providerSubscriptionId: string; cancelAtPeriodEnd: boolean; at: Date }
   | { type: 'subscription.payment_failed'; providerSubscriptionId: string; attempt: number | null }
@@ -128,8 +248,13 @@ export type BillingEvent =
    * `stillOpen`: o gateway deixou a assinatura aberta sem pagamento (Stripe: `unpaid`, `paused`); o core manda cancelar.
    */
   | { type: 'subscription.canceled'; providerSubscriptionId: string; at: Date; exhausted: boolean; stillOpen?: boolean }
-  /** Estorno ou chargeback: acesso termina já. O gateway diz o checkout (AbacatePay) ou a assinatura (Stripe). */
-  | { type: 'payment.reversed'; providerCheckoutId: string | null; providerSubscriptionId?: string | null; at: Date; reason: 'refund' | 'dispute' }
+  /**
+   * Estorno ou chargeback: acesso termina já, menos no estorno parcial (`partial`), que só fica registrado.
+   * O gateway diz o checkout (AbacatePay) ou a assinatura (Stripe). Com `providerPaymentId` e `amount` (total
+   * estornado daquele pagamento até agora), o estorno entra no histórico de pagamentos. `amount` nulo num estorno
+   * que não é parcial (contestação perdida): estorna o que sobrou do pagamento.
+   */
+  | { type: 'payment.reversed'; providerCheckoutId: string | null; providerSubscriptionId?: string | null; at: Date; reason: 'refund' | 'dispute'; partial?: boolean; providerPaymentId?: string | null; amount?: number | null }
   | { type: 'ignored' };
 
 export type WebhookInput = { rawBody: string; headers: Record<string, string | string[] | undefined>; query: Record<string, string | undefined> };
@@ -189,6 +314,8 @@ export type Store = {
   lockReference(referenceId: string): Promise<void>;
   /** Catálogo editável (planos, cupons, overrides). Sem ele, os planos vêm de `plans` no código. */
   catalog?: CatalogStore;
+  /** Pagamentos, revendedoras, vínculos e comissão. Sem ele, nada disso é registrado. */
+  partners?: PartnerStore;
 };
 
 export type SubscriptionFilter = { status?: Status[]; referenceId?: string; plan?: string; /** Quem pagou (para a pessoa achar as próprias). */ buyerId?: string; limit?: number; offset?: number };
