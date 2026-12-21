@@ -1,4 +1,4 @@
-import type { BillingEvent, CatalogStore, Coupon, Override, Plan, Provider, Store, Subscription } from './types.ts';
+import type { BillingEvent, CatalogStore, Commission, Coupon, Override, Partner, PartnerStore, PartnerTrial, Payment, Payout, Plan, Provider, Referral, Store, Subscription } from './types.ts';
 
 /** Store em memória, para testes e protótipo. Sem rollback de verdade. */
 export function memoryStore(): Store & { rows: Subscription[] } {
@@ -26,9 +26,54 @@ export function memoryStore(): Store & { rows: Subscription[] } {
         .slice(f.offset ?? 0, (f.offset ?? 0) + (f.limit ?? 50))
         .map((x) => ({ ...x })),
   };
+  const pagamentos: Payment[] = [];
+  const revendedoras = new Map<string, Partner>();
+  const vinculos: Referral[] = [];
+  const comissoes: Commission[] = [];
+  const repasses: Payout[] = [];
+  const testes: PartnerTrial[] = [];
+  let seq = 0;
+  // ordem de criação estável mesmo com o relógio parado
+  const criado = () => new Date(Date.now() + ++seq);
+  const partners: PartnerStore = {
+    insertPayment: async (p) => void pagamentos.push({ ...copia(p), createdAt: criado() }),
+    listPayments: async (f) =>
+      pagamentos
+        .filter((p) => (!f.referenceIds || f.referenceIds.includes(p.referenceId)) && (!f.providerPaymentId || p.providerPaymentId === f.providerPaymentId) && (!f.provider || p.provider === f.provider))
+        .sort((a, b) => a.at.getTime() - b.at.getTime() || a.createdAt.getTime() - b.createdAt.getTime())
+        .map(copia),
+    savePartner: async (p) => void revendedoras.set(p.id, { ...copia(p), createdAt: revendedoras.get(p.id)?.createdAt ?? criado() }),
+    getPartner: async (id) => (revendedoras.has(id) ? copia(revendedoras.get(id)!) : null),
+    partnerByCode: async (c) => copia([...revendedoras.values()].find((p) => p.code === c) ?? null),
+    partnerByUser: async (u) => copia([...revendedoras.values()].find((p) => p.userId === u && p.active) ?? null),
+    listPartners: async () => [...revendedoras.values()].sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime()).map(copia),
+    insertReferral: async (r) => void vinculos.push(copia(r)),
+    async updateReferral(id, patch) {
+      const r = vinculos.find((x) => x.id === id);
+      if (r) Object.assign(r, copia(patch));
+    },
+    activeReferral: async (ref) => copia(vinculos.find((x) => x.referenceId === ref && !x.endedAt) ?? null),
+    listReferrals: async (f) =>
+      vinculos
+        .filter((x) => (!f.partnerId || x.partnerId === f.partnerId) && (!f.referenceId || x.referenceId === f.referenceId))
+        .sort((a, b) => b.acceptedAt.getTime() - a.acceptedAt.getTime())
+        .map(copia),
+    insertCommission: async (c) => void comissoes.push({ ...copia(c), createdAt: criado() }),
+    listCommissions: async (f) => comissoes.filter((c) => (!f.partnerId || c.partnerId === f.partnerId) && (!f.paymentId || c.paymentId === f.paymentId)).map(copia),
+    async insertPayout(p, ids) {
+      repasses.push({ ...copia(p), createdAt: criado() });
+      for (const c of comissoes) if (ids.includes(c.id)) c.payoutId = p.id;
+    },
+    listPayouts: async (id) => repasses.filter((p) => p.partnerId === id).sort((a, b) => b.paidAt.getTime() - a.paidAt.getTime()).map(copia),
+    insertPartnerTrial: async (t) => void testes.push(copia(t)),
+    partnerTrial: async (ref) => copia(testes.find((t) => t.referenceId === ref) ?? null),
+    countPartnerTrials: async (id, since) => testes.filter((t) => t.partnerId === id && t.at > since).length,
+  };
+
   const store: Store & { rows: Subscription[] } = {
     rows,
     catalog,
+    partners,
     async insert(s) {
       const t = new Date();
       const r = { ...s, createdAt: new Date(t.getTime() + rows.length), updatedAt: t };

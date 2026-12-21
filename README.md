@@ -13,10 +13,10 @@ gateway ── webhook ──► web.ts / fastify.ts (corpo cru) ──► core.
 Sem registry: dependência git com tag. O pacote é TypeScript cru (Node ≥ 22.18 tira os tipos sozinho; no Next, ponha em `transpilePackages`).
 
 ```json
-"@ogoulart/billing": "github:goul4rt/billing#v0.3.0"
+"@ogoulart/billing": "github:goul4rt/billing#v0.4.0"
 ```
 
-Banco: `src/schema.sql` (esquema completo) ou as migrações em ordem: vindo da 0.1, `src/migrations/0002_catalog.sql`; vindo da 0.2, `src/migrations/0003_buyer.sql`.
+Banco: `src/schema.sql` (esquema completo) ou as migrações em ordem: vindo da 0.1, `src/migrations/0002_catalog.sql`; vindo da 0.2, `src/migrations/0003_buyer.sql`; vindo da 0.3, `src/migrations/0004_partners.sql`.
 
 ## Uso
 
@@ -78,6 +78,42 @@ Planos fixos no código continuam valendo (`plans: [...]` em vez do catálogo).
 - **Teste grátis do gateway: um por referência**, nunca na troca nem com cupom.
 - **Webhook idempotente e atômico:** grava o evento e aplica na mesma transação. Retentativa (mesmo id) vira no-op; se a aplicação falha, nada fica gravado e o 500 faz o gateway reenviar.
 
+## Pagamentos
+
+Cada cobrança do gateway (fatura paga) e cada estorno viram uma linha em `billing.payments`, para toda referência: é o histórico de cobrança (`admin.listPayments(referenceId)`) e a base da comissão. O mesmo pagamento nunca entra duas vezes; o estorno parcial entra no histórico sem cortar o acesso. Hoje só a Stripe manda o valor; gateway sem valor não registra nada e o resto funciona igual.
+
+## Revendedoras
+
+Indicação com comissão: o cliente paga pelo gateway como qualquer um, e a revendedora ganha uma porcentagem de cada pagamento da referência que trouxe. O pacote garante as regras; o app faz as telas, diz quem manda na referência e o que "ver a referência" mostra.
+
+```ts
+createBilling({ ..., partners: { trialPlan: 'teste', trialHours: 24, holdDays: 30 } });
+
+// admin (autorize antes)
+const p = await billing.admin.savePartner({ userId, name: 'Fulana', code: 'fulana', commissionBps: 3000, maxCouponPercent: 20, trialQuota: 10 });
+await billing.admin.balance(p.id);                          // { available, pending, paid, nextReleaseAt }
+await billing.admin.createPayout(p.id, { paidAt, note: 'Pix' });
+await billing.admin.endPartner(p.id, { endCommissions: false });
+
+// dono da referência, pelo link (o app confere que ele manda nela)
+await billing.referrals.attach({ code: 'fulana', referenceId, userId, viewAccess: true });
+await billing.referrals.setViewAccess(referenceId, false);
+await billing.referrals.canView(partnerUserId, referenceId);
+
+// área da revendedora
+await billing.partners.overview(userId, { since: inicioDoMes });  // clientes, pagamentos com comissão, saldos, números
+await billing.partners.saveCoupon(userId, { code: 'FULANA10', value: 10 });
+await billing.partners.grantTrial(userId, referenceId);
+```
+
+- **Vínculo** é da referência, para sempre (troca de plano, cancelamento e volta). Só vincula referência que **nunca pagou** (teste do gateway sem cobrança, teste do app e cortesia não contam) e sem outra revendedora; o primeiro fica. A revendedora não vincula a si mesma nem usa o próprio cupom. O admin desfaz um vínculo (o histórico fica, e a referência fica livre).
+- **Comissão** = valor pago (com cupom, sem taxa do gateway) × taxa do momento, congelada no lançamento. Entra num repasse `holdDays` depois do pagamento; estorno vira lançamento negativo na hora, na taxa do pagamento estornado. Pagamento anterior ao vínculo não gera comissão.
+- **Repasse** junta o disponível (o pendente fica); só sai com saldo positivo. Quem paga (Pix, transferência) é o admin, fora do pacote.
+- **Desligar** tira a área, o link e os cupons. Com `endCommissions`, os pagamentos seguintes não geram comissão; sem, continuam.
+- **Cupom da revendedora**: só porcentagem, até o teto dela. Pagar com ele numa referência livre que nunca pagou cria o vínculo (`source: 'coupon'`).
+- **Teste da revendedora**: concessão `trial` do `trialPlan` por `trialHours`; só em cliente dela, sem acesso agora, um por referência para sempre, `trialQuota` em 30 dias corridos. Não gasta o teste do gateway.
+- **A revendedora nunca vê quem pagou** nem ids do gateway: `overview` não devolve `buyerId`.
+
 ## Gateways
 
 | | AbacatePay | Stripe |
@@ -125,7 +161,7 @@ Como o adaptador decide:
 
 ## Testes
 
-`node --test 'src/**/*.test.ts'`: ciclo de vida com o gateway falso, assinatura e tradução dos webhooks da Stripe (com estorno resolvido pela API falsa), idempotência, teste grátis, estorno, troca de plano com crédito, cupom, overrides, concedidas, segurança das URLs, HMAC e tradução dos eventos com o payload da documentação da AbacatePay.
+`node --test 'src/**/*.test.ts'`. Com `BILLING_TEST_PG=postgres://.../billing_test` (o nome do banco precisa ter "test": ele é apagado e recriado), a suíte de revendedoras roda também contra o Postgres. Cobre: ciclo de vida com o gateway falso, assinatura e tradução dos webhooks da Stripe (com estorno resolvido pela API falsa), idempotência, teste grátis, estorno, troca de plano com crédito, cupom, overrides, concedidas, segurança das URLs, HMAC e tradução dos eventos com o payload da documentação da AbacatePay.
 
 ## Fora por enquanto
 

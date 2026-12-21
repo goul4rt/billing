@@ -1,6 +1,6 @@
 {
   "name": "@ogoulart/billing",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Assinaturas agnósticas de gateway (Stripe e AbacatePay): catálogo editável, gates por plano, cupons e overrides.",
   "type": "module",
   "main": "./src/index.ts",
@@ -26,6 +26,7 @@
   "devDependencies": {
     "@types/node": "^22.15.3",
     "fastify": "^5.6.1",
+    "postgres": "^3.4.11",
     "typescript": "^5.9.3"
   },
   "license": "MIT",
