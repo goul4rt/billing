@@ -193,8 +193,21 @@ export function createBilling(o: BillingOptions) {
     if (ev.type === 'payment.reversed') {
       const s = (ev.providerCheckoutId ? await store.byProviderCheckout(p, ev.providerCheckoutId) : null)
         ?? (ev.providerSubscriptionId ? await store.byProviderSubscription(p, ev.providerSubscriptionId) : null);
-      if (!s) return null;
-      if (ev.providerPaymentId && ev.amount != null) await parceiras.recordReversal(store, p, ev.providerPaymentId, ev.amount, ev.at);
+      // sem total (contestação perdida): estorna o que sobrou do pagamento
+      const total = ev.amount ?? (ev.partial ? undefined : null);
+      if (!s) {
+        // pagamento de um checkout órfão (a assinatura do gateway nunca foi ligada a uma linha): só o histórico
+        const pago = ev.providerPaymentId && store.partners
+          ? (await store.partners.listPayments({ provider: p, providerPaymentId: ev.providerPaymentId })).find((x) => x.kind === 'payment')
+          : undefined;
+        const dona = pago ? await store.byId(pago.subscriptionId) : null;
+        if (!dona || total === undefined) return null;
+        await store.lockReference(dona.referenceId);
+        await parceiras.recordReversal(store, p, ev.providerPaymentId!, total, ev.at);
+        return { registrado: dona };
+      }
+      await store.lockReference(s.referenceId);
+      if (ev.providerPaymentId && total !== undefined) await parceiras.recordReversal(store, p, ev.providerPaymentId, total, ev.at);
       // parcial: fica no histórico, o acesso segue
       if (ev.partial) return { registrado: s };
       return { antes: s, s: await store.update(s.id, { status: 'canceled', endedAt: ev.at, periodEnd: ev.at, canceledAt: s.canceledAt ?? ev.at }) };
@@ -203,6 +216,7 @@ export function createBilling(o: BillingOptions) {
     if (ev.type === 'payment.succeeded') {
       const s = (await store.byProviderSubscription(p, ev.providerSubscriptionId)) ?? (ev.externalId ? await store.byId(ev.externalId) : null);
       if (!s) return null;
+      await store.lockReference(s.referenceId); // contra o aceite de um link ao mesmo tempo
       await parceiras.recordPayment(store, s, ev.payment, ev.at);
       return { registrado: s };
     }
@@ -273,7 +287,10 @@ export function createBilling(o: BillingOptions) {
 
     if (ev.type === 'subscription.renewed') {
       // o dinheiro entrou mesmo se a assinatura já estava encerrada (o estorno, se houver, entra depois)
-      if (ev.payment) await parceiras.recordPayment(store, s, ev.payment, ev.at);
+      if (ev.payment) {
+        await store.lockReference(s.referenceId);
+        await parceiras.recordPayment(store, s, ev.payment, ev.at);
+      }
       // encerrada por troca de plano ou estorno e o gateway cobrou de novo: não reabre (o handler cancela outra vez)
       if (s.status === 'canceled' && s.endedAt && s.endedAt <= ev.at) return { antes: s, s };
       // renova a partir do fim do período pago (ou de agora, se a cobrança atrasou além dele)

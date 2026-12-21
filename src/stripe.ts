@@ -298,7 +298,9 @@ export function stripe(o: StripeOptions): Provider {
         const corta = reembolso ? obj?.refunded === true || (obj?.amount > 0 && obj?.amount_refunded >= obj?.amount) : obj?.status === 'lost';
         const vale = corta || (reembolso && obj?.amount_refunded > 0);
         const achado = vale ? await assinaturaDoPagamento(id(obj?.payment_intent), reembolso ? obj?.id ?? null : id(obj?.charge)) : null;
-        const valor = reembolso ? obj?.amount_refunded : obj?.amount;
+        // reembolso: o total estornado até agora; contestação perdida: sem total (o valor dela não conta reembolso
+        // anterior), e o core estorna o que sobrou do pagamento
+        const valor = reembolso ? obj?.amount_refunded : null;
         event = achado
           ? { type: 'payment.reversed', providerCheckoutId: null, providerSubscriptionId: achado.sub, at, reason: reembolso ? 'refund' : 'dispute', partial: !corta, providerPaymentId: achado.invoice, amount: typeof valor === 'number' ? valor : null }
           : { type: 'ignored' };

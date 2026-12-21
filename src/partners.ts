@@ -129,8 +129,10 @@ export function createPartners(d: Deps) {
       if (!store.partners || !(info.amount > 0)) return;
       const repetido = (await store.partners.listPayments({ provider: s.provider, providerPaymentId: info.id })).some((p) => p.kind === 'payment');
       if (repetido) return;
-      // cupom de revendedora numa referência livre que nunca pagou: vira cliente dela
-      if (s.coupon && store.catalog && !(await store.partners.activeReferral(s.referenceId))) {
+      // cupom de revendedora no primeiro pagamento de uma referência que nunca pagou e nunca teve vínculo: vira
+      // cliente dela. Renovação não vincula (o admin pode ter desfeito o vínculo; o cupom pode ter ganho dona depois).
+      const primeiro = !(await store.partners.listPayments({ referenceIds: [s.referenceId] })).some((p) => p.kind === 'payment' && p.subscriptionId === s.id);
+      if (s.coupon && store.catalog && primeiro && !(await store.partners.listReferrals({ referenceId: s.referenceId })).length) {
         const c = await store.catalog.getCoupon(s.coupon);
         const p = c?.partnerId ? await store.partners.getPartner(c.partnerId) : null;
         if (p?.active && s.buyerId && p.userId !== s.buyerId && !(await jaPagou(store, s.referenceId, s.id))) {
@@ -145,15 +147,18 @@ export function createPartners(d: Deps) {
       await comissionar(store, pg);
     },
 
-    /** Estorno: `total` é o estornado daquele pagamento até agora; entra só a diferença. */
-    async recordReversal(store: Store, provider: string, providerPaymentId: string, total: number, at: Date) {
+    /**
+     * Estorno: `total` é o estornado daquele pagamento até agora; entra só a diferença. `null`: estorno do que
+     * sobrou (contestação perdida, que traz só o valor contestado). Chame com a referência travada.
+     */
+    async recordReversal(store: Store, provider: string, providerPaymentId: string, total: number | null, at: Date) {
       if (!store.partners) return;
       const lista = await store.partners.listPayments({ provider, providerPaymentId });
       const pago = lista.find((p) => p.kind === 'payment');
       if (!pago) return; // pagamento de antes do registro
       const estornos = lista.filter((p) => p.kind === 'reversal');
       const ja = estornos.reduce((a, p) => a + p.amount, 0);
-      const delta = Math.min(total, pago.amount) - ja;
+      const delta = Math.min(total ?? pago.amount, pago.amount) - ja;
       if (delta <= 0) return;
       const rev: Payment = { id: randomUUID(), referenceId: pago.referenceId, subscriptionId: pago.subscriptionId, provider, providerPaymentId, kind: 'reversal', amount: delta, at, createdAt: at };
       await store.partners.insertPayment(rev);
@@ -164,7 +169,9 @@ export function createPartners(d: Deps) {
         const resta = c.amount - descontado;
         const valor = ja + delta >= pago.amount ? resta : Math.min(resta, Math.round((delta * c.bps) / 10_000));
         if (valor <= 0) continue;
-        await store.partners.insertCommission({ id: randomUUID(), partnerId: c.partnerId, referenceId: c.referenceId, paymentId: rev.id, amount: -valor, bps: c.bps, availableAt: at, payoutId: null });
+        // o desconto libera junto com a comissão que ele abate: o disponível não fica negativo por uma pendente
+        const availableAt = c.availableAt > at ? c.availableAt : at;
+        await store.partners.insertCommission({ id: randomUUID(), partnerId: c.partnerId, referenceId: c.referenceId, paymentId: rev.id, amount: -valor, bps: c.bps, availableAt, payoutId: null });
       }
     },
 
@@ -229,12 +236,16 @@ export function createPartners(d: Deps) {
             plan: s?.plan ?? null, periodEnd: s?.periodEnd ?? null, coupon: s?.coupon ?? null,
           });
         }
-        const desde = new Map(vinculos.map((r) => [r.referenceId, r.acceptedAt]));
+        // extrato: pagamentos de cada vínculo dela, inclusive os desfeitos, enquanto valiam (fecha com o saldo)
+        const todos = await ps().listReferrals({ partnerId: p.id });
+        const janelas = new Map<string, Referral[]>();
+        for (const r of todos) janelas.set(r.referenceId, [...(janelas.get(r.referenceId) ?? []), r]);
+        const valia = (ref: string, at: Date) => (janelas.get(ref) ?? []).some((r) => at >= r.acceptedAt && (!r.endedAt || at < r.endedAt));
         const comissoes = await ps().listCommissions({ partnerId: p.id });
         const porPagamento = new Map<string, number>();
         for (const c of comissoes) porPagamento.set(c.paymentId, (porPagamento.get(c.paymentId) ?? 0) + c.amount);
-        const payments = (vinculos.length ? await ps().listPayments({ referenceIds: [...desde.keys()] }) : [])
-          .filter((x) => x.at >= desde.get(x.referenceId)!)
+        const payments = (janelas.size ? await ps().listPayments({ referenceIds: [...janelas.keys()] }) : [])
+          .filter((x) => valia(x.referenceId, x.at) || porPagamento.has(x.id))
           .map((x) => ({ id: x.id, referenceId: x.referenceId, kind: x.kind, amount: x.amount, at: x.at, commission: porPagamento.get(x.id) ?? 0 }));
         const recentes = payments.filter((x) => x.at >= opts.since);
         const t = d.now();
@@ -286,6 +297,7 @@ export function createPartners(d: Deps) {
         if (!plan || !(await d.planExists(plan))) throw new BillingError('partner_trials_disabled', 501);
         return d.store.transaction(async (store) => {
           await store.lockReference(referenceId);
+          await store.lockReference(`partner:${p.id}`); // a cota é dela, não da referência
           const r = await ps(store).activeReferral(referenceId);
           if (!r || r.partnerId !== p.id) throw new BillingError('not_your_client', 403);
           const t = d.now();
@@ -309,18 +321,21 @@ export function createPartners(d: Deps) {
         if (!Number.isInteger(input.commissionBps) || input.commissionBps < 0 || input.commissionBps > 10_000) throw new BillingError('invalid_partner_commission', 400);
         if (!Number.isInteger(input.maxCouponPercent) || input.maxCouponPercent < 0 || input.maxCouponPercent > 99) throw new BillingError('invalid_partner_coupon', 400);
         if (!Number.isInteger(input.trialQuota) || input.trialQuota < 0) throw new BillingError('invalid_partner_trials', 400);
-        const antes = input.id ? await ps().getPartner(input.id) : null;
-        if (input.id && !antes) throw new BillingError('partner_not_found', 404);
-        const doCodigo = await ps().partnerByCode(code);
-        if (doCodigo && doCodigo.id !== antes?.id) throw new BillingError('partner_code_taken', 409);
-        const daPessoa = await ps().partnerByUser(input.userId.trim());
-        if (daPessoa && daPessoa.id !== antes?.id) throw new BillingError('partner_user_taken', 409);
-        const id = antes?.id ?? randomUUID();
-        await ps().savePartner({
-          id, userId: input.userId.trim(), name: input.name.trim(), code, commissionBps: input.commissionBps, maxCouponPercent: input.maxCouponPercent, trialQuota: input.trialQuota,
-          active: antes?.active ?? true, endedAt: antes?.endedAt ?? null, commissionsEndedAt: antes?.commissionsEndedAt ?? null,
+        return d.store.transaction(async (store) => {
+          await store.lockReference('partners:admin');
+          const antes = input.id ? await ps(store).getPartner(input.id) : null;
+          if (input.id && !antes) throw new BillingError('partner_not_found', 404);
+          const doCodigo = await ps(store).partnerByCode(code);
+          if (doCodigo && doCodigo.id !== antes?.id) throw new BillingError('partner_code_taken', 409);
+          const daPessoa = await ps(store).partnerByUser(input.userId.trim());
+          if (daPessoa && daPessoa.id !== antes?.id) throw new BillingError('partner_user_taken', 409);
+          const id = antes?.id ?? randomUUID();
+          await ps(store).savePartner({
+            id, userId: input.userId.trim(), name: input.name.trim(), code, commissionBps: input.commissionBps, maxCouponPercent: input.maxCouponPercent, trialQuota: input.trialQuota,
+            active: antes?.active ?? true, endedAt: antes?.endedAt ?? null, commissionsEndedAt: antes?.commissionsEndedAt ?? null,
+          });
+          return (await ps(store).getPartner(id))!;
         });
-        return (await ps().getPartner(id))!;
       },
 
       /** Com clientes vivos e saldos. */

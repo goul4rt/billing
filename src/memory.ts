@@ -33,21 +33,33 @@ export function memoryStore(): Store & { rows: Subscription[] } {
   const repasses: Payout[] = [];
   const testes: PartnerTrial[] = [];
   let seq = 0;
+  const travas = new Map<string, Promise<void>>();
   // ordem de criação estável mesmo com o relógio parado
   const criado = () => new Date(Date.now() + ++seq);
   const partners: PartnerStore = {
-    insertPayment: async (p) => void pagamentos.push({ ...copia(p), createdAt: criado() }),
+    async insertPayment(p) {
+      if (p.kind === 'payment' && pagamentos.some((x) => x.kind === 'payment' && x.provider === p.provider && x.providerPaymentId === p.providerPaymentId)) throw new Error('billing_payments_once');
+      pagamentos.push({ ...copia(p), createdAt: criado() });
+    },
     listPayments: async (f) =>
       pagamentos
         .filter((p) => (!f.referenceIds || f.referenceIds.includes(p.referenceId)) && (!f.providerPaymentId || p.providerPaymentId === f.providerPaymentId) && (!f.provider || p.provider === f.provider))
         .sort((a, b) => a.at.getTime() - b.at.getTime() || a.createdAt.getTime() - b.createdAt.getTime())
         .map(copia),
-    savePartner: async (p) => void revendedoras.set(p.id, { ...copia(p), createdAt: revendedoras.get(p.id)?.createdAt ?? criado() }),
+    async savePartner(p) {
+      const outras = [...revendedoras.values()].filter((x) => x.id !== p.id);
+      if (outras.some((x) => x.code === p.code)) throw new Error('partners_code_key');
+      if (p.active && outras.some((x) => x.active && x.userId === p.userId)) throw new Error('billing_partners_user_active');
+      revendedoras.set(p.id, { ...copia(p), createdAt: revendedoras.get(p.id)?.createdAt ?? criado() });
+    },
     getPartner: async (id) => (revendedoras.has(id) ? copia(revendedoras.get(id)!) : null),
     partnerByCode: async (c) => copia([...revendedoras.values()].find((p) => p.code === c) ?? null),
     partnerByUser: async (u) => copia([...revendedoras.values()].find((p) => p.userId === u && p.active) ?? null),
     listPartners: async () => [...revendedoras.values()].sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime()).map(copia),
-    insertReferral: async (r) => void vinculos.push(copia(r)),
+    async insertReferral(r) {
+      if (vinculos.some((x) => x.referenceId === r.referenceId && !x.endedAt)) throw new Error('billing_referrals_live');
+      vinculos.push(copia(r));
+    },
     async updateReferral(id, patch) {
       const r = vinculos.find((x) => x.id === id);
       if (r) Object.assign(r, copia(patch));
@@ -62,10 +74,13 @@ export function memoryStore(): Store & { rows: Subscription[] } {
     listCommissions: async (f) => comissoes.filter((c) => (!f.partnerId || c.partnerId === f.partnerId) && (!f.paymentId || c.paymentId === f.paymentId)).map(copia),
     async insertPayout(p, ids) {
       repasses.push({ ...copia(p), createdAt: criado() });
-      for (const c of comissoes) if (ids.includes(c.id)) c.payoutId = p.id;
+      for (const c of comissoes) if (ids.includes(c.id) && !c.payoutId) c.payoutId = p.id;
     },
     listPayouts: async (id) => repasses.filter((p) => p.partnerId === id).sort((a, b) => b.paidAt.getTime() - a.paidAt.getTime()).map(copia),
-    insertPartnerTrial: async (t) => void testes.push(copia(t)),
+    async insertPartnerTrial(t) {
+      if (testes.some((x) => x.referenceId === t.referenceId)) throw new Error('partner_trials_pkey');
+      testes.push(copia(t));
+    },
     partnerTrial: async (ref) => copia(testes.find((t) => t.referenceId === ref) ?? null),
     countPartnerTrials: async (id, since) => testes.filter((t) => t.partnerId === id && t.at > since).length,
   };
@@ -98,7 +113,29 @@ export function memoryStore(): Store & { rows: Subscription[] } {
       return true;
     },
     lockReference: async () => {},
-    transaction: (fn) => fn(store),
+    // Trava como a do Postgres: dentro da transação, segura a chave até ela acabar (fora, não trava nada).
+    async transaction(fn) {
+      const minhas = new Map<string, () => void>();
+      const tx: Store = {
+        ...store,
+        async lockReference(ref) {
+          if (minhas.has(ref)) return;
+          const antes = travas.get(ref) ?? Promise.resolve();
+          let soltar!: () => void;
+          const minha = new Promise<void>((r) => (soltar = r));
+          const fila = antes.then(() => minha);
+          travas.set(ref, fila);
+          minhas.set(ref, () => { soltar(); if (travas.get(ref) === fila) travas.delete(ref); });
+          await antes;
+        },
+        transaction: (f) => f(tx),
+      };
+      try {
+        return await fn(tx);
+      } finally {
+        for (const s of minhas.values()) s();
+      }
+    },
   };
   return store;
 }

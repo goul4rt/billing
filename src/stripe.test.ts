@@ -149,7 +149,7 @@ test('reembolso e contestação perdida acham a assinatura e a fatura pelo Payme
 
   const perdida = evento('charge.dispute.closed', { id: 'dp_1', status: 'lost', amount: 1990, charge: 'ch_2', payment_intent: null });
   const d = await p.parseWebhook({ rawBody: perdida, headers: { 'stripe-signature': assinar(perdida) }, query: {} });
-  assert.deepEqual(d.event, { type: 'payment.reversed', providerCheckoutId: null, providerSubscriptionId: 'sub_9', at: AGORA, reason: 'dispute', partial: false, providerPaymentId: 'in_9', amount: 1990 });
+  assert.deepEqual(d.event, { type: 'payment.reversed', providerCheckoutId: null, providerSubscriptionId: 'sub_9', at: AGORA, reason: 'dispute', partial: false, providerPaymentId: 'in_9', amount: null });
 
   const ganha = evento('charge.dispute.closed', { id: 'dp_1', status: 'won', charge: 'ch_2', payment_intent: 'pi_1' });
   assert.equal((await p.parseWebhook({ rawBody: ganha, headers: { 'stripe-signature': assinar(ganha) }, query: {} })).event.type, 'ignored');

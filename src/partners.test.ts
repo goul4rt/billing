@@ -226,7 +226,7 @@ test('estorno desconta a comissão na hora, na taxa do pagamento estornado', asy
   await billing.admin.savePartner({ ...REV, id: partner.id, commissionBps: 5000 });
   await enviar({ type: 'payment.reversed', providerCheckoutId: null, providerSubscriptionId: 'sub_g1', at: T0, reason: 'refund', partial: true, providerPaymentId: 'inv_g1_1', amount: 1000 });
   const b = await billing.admin.balance(partner.id);
-  assert.deepEqual([b.available, b.pending], [-300, 597]);
+  assert.deepEqual([b.available, b.pending], [0, 297], 'o desconto fica no prazo da comissão que ele abate');
   await enviar({ type: 'payment.reversed', providerCheckoutId: null, providerSubscriptionId: 'sub_g1', at: T0, reason: 'refund', providerPaymentId: 'inv_g1_1', amount: 1990 });
   const c = await billing.admin.balance(partner.id);
   assert.equal(c.available + c.pending, 0, 'estorno total zera a comissão, sem sobra de arredondamento');
@@ -417,4 +417,238 @@ test('revendedora desligada entre o checkout e o pagamento: o cupom dela não vi
   await enviar({ type: 'subscription.activated', providerSubscriptionId: 'sub_g1', providerCheckoutId: s.providerCheckoutId, providerCustomerId: 'cus', externalId: subscriptionId, at: T0, trialEnd: null });
   await enviar({ type: 'payment.succeeded', providerSubscriptionId: 'sub_g1', at: T0, payment: { id: 'inv_1', amount: 1791 } });
   assert.equal(await billing.referrals.get('g1'), null);
+});
+
+// ── revisão de fora (20/12): achados de código e lacunas de teste ───────────────────────────────────────
+
+const estorno = (o: { sub?: string; inv: string; total: number | null; partial?: boolean; at?: Date; reason?: 'refund' | 'dispute' }): BillingEvent => ({
+  type: 'payment.reversed', providerCheckoutId: null, providerSubscriptionId: o.sub ?? 'sub_g1', at: o.at ?? T0, reason: o.reason ?? 'refund',
+  partial: o.partial ?? false, providerPaymentId: o.inv, amount: o.total,
+});
+
+test('renovação paga com o cupom dela não recria o vínculo que o admin desfez', async () => {
+  const { billing, assinar, renovar, avancar, partner } = await comRevendedora();
+  await billing.partners.saveCoupon('rev_u', { code: 'fulana10', value: 10 });
+  await assinar('g1', 'dono', { coupon: 'fulana10' });
+  await billing.admin.detachReferral('g1');
+  avancar(31);
+  await renovar('g1', 2, 1791);
+  assert.equal(await billing.referrals.get('g1'), null);
+  const b = await billing.admin.balance(partner.id);
+  assert.equal(b.available + b.pending, 537, 'só a comissão do primeiro pagamento');
+});
+
+test('cupom que ganha dona depois não leva assinantes antigos na renovação', async () => {
+  const { billing, assinar, renovar, avancar } = await comRevendedora();
+  await billing.admin.saveCoupon({ code: 'VELHO', kind: 'percent', value: 10, plans: null, maxRedemptions: null, startsAt: null, expiresAt: null, active: true, notes: null });
+  await assinar('g1', 'dono', { coupon: 'velho' });
+  // pela tela dela não muda de dona; o admin pode dar dona ao cupom
+  await assert.rejects(billing.partners.saveCoupon('rev_u', { code: 'velho', value: 10 }), { code: 'coupon_not_yours' });
+  const partner = (await billing.partners.me('rev_u'))!;
+  await billing.admin.saveCoupon({ code: 'VELHO', kind: 'percent', value: 10, plans: null, maxRedemptions: null, startsAt: null, expiresAt: null, active: true, notes: null, partnerId: (await billing.admin.listPartners())[0]!.id });
+  avancar(31);
+  await renovar('g1', 2, 1791);
+  assert.equal(await billing.referrals.get('g1'), null, 'quem já assinava não vira cliente dela');
+  assert.ok(partner);
+});
+
+test('dois estornos do mesmo pagamento ao mesmo tempo contam uma vez só', async () => {
+  const { billing, enviar, assinar, partner } = await comRevendedora();
+  await billing.referrals.attach({ code: 'fulana', referenceId: 'g1', userId: 'dono' });
+  await assinar('g1');
+  await Promise.all([enviar(estorno({ inv: 'inv_g1_1', total: 500, partial: true })), enviar(estorno({ inv: 'inv_g1_1', total: 1000, partial: true }))]);
+  const h = await billing.admin.listPayments('g1');
+  assert.equal(h.filter((p) => p.kind === 'reversal').reduce((a, p) => a + p.amount, 0), 1000);
+  const b = await billing.admin.balance(partner.id);
+  assert.equal(b.available + b.pending, 597 - 300);
+});
+
+test('contestação perdida depois de reembolso parcial estorna o resto inteiro e zera a comissão', async () => {
+  const { billing, enviar, assinar, partner } = await comRevendedora();
+  await billing.referrals.attach({ code: 'fulana', referenceId: 'g1', userId: 'dono' });
+  await assinar('g1');
+  await enviar(estorno({ inv: 'inv_g1_1', total: 500, partial: true }));
+  // a contestação traz só o valor contestado, não o total estornado: sem total, vale como estorno do resto
+  await enviar(estorno({ inv: 'inv_g1_1', total: null, reason: 'dispute' }));
+  const h = await billing.admin.listPayments('g1');
+  assert.equal(h.filter((p) => p.kind === 'reversal').reduce((a, p) => a + p.amount, 0), 1990);
+  const b = await billing.admin.balance(partner.id);
+  assert.equal(b.available + b.pending, 0);
+  assert.equal((await billing.access('g1')).active, false);
+});
+
+test('o mesmo total de estorno reenviado não cria linha; estorno acima do pago fica no pago', async () => {
+  const { billing, enviar, assinar } = await montar();
+  await assinar('g1');
+  await enviar(estorno({ inv: 'inv_g1_1', total: 500, partial: true }));
+  await enviar(estorno({ inv: 'inv_g1_1', total: 500, partial: true }));
+  await enviar(estorno({ inv: 'inv_g1_1', total: 5000 }));
+  const h = await billing.admin.listPayments('g1');
+  assert.deepEqual(h.filter((p) => p.kind === 'reversal').map((p) => p.amount), [500, 1490]);
+});
+
+test('aceite do link e primeiro pagamento ao mesmo tempo: ou vincula com comissão, ou recusa', async () => {
+  for (let i = 0; i < 2; i++) {
+    const { billing, store, enviar, partner } = await comRevendedora();
+    const { subscriptionId } = await billing.upgrade({ user: { id: 'u', email: 'u@x.y' }, referenceId: 'g1', plan: 'premium', ...URLS });
+    const s = (await store.byId(subscriptionId))!;
+    await enviar({ type: 'subscription.activated', providerSubscriptionId: 'sub_g1', providerCheckoutId: s.providerCheckoutId, providerCustomerId: 'cus', externalId: subscriptionId, at: T0, trialEnd: new Date(T0.getTime() + 7 * DIA) });
+    const pagar = () => enviar({ type: 'payment.succeeded', providerSubscriptionId: 'sub_g1', at: T0, payment: { id: 'inv_1', amount: 1990 } });
+    const aceitar = () => billing.referrals.attach({ code: 'fulana', referenceId: 'g1', userId: 'dono' }).then(() => 'ok', (e) => e.code);
+    const [r] = i === 0 ? [await aceitar(), await pagar()] : await Promise.all([aceitar(), pagar()]);
+    const b = await billing.admin.balance(partner.id);
+    if (r === 'ok') assert.equal(b.pending, 597, `rodada ${i}: vinculou, então comissiona`);
+    else assert.equal(r, 'reference_already_paid', `rodada ${i}`);
+  }
+});
+
+test('pagamento de checkout órfão estornado à mão: o estorno entra e a comissão volta', async () => {
+  const { billing, store, enviar, partner } = await comRevendedora();
+  await billing.referrals.attach({ code: 'fulana', referenceId: 'g1', userId: 'dono' });
+  const velho = await billing.upgrade({ user: { id: 'u', email: 'u@x.y' }, referenceId: 'g1', plan: 'premium', ...URLS });
+  const novo = await billing.upgrade({ user: { id: 'u', email: 'u@x.y' }, referenceId: 'g1', plan: 'premium', ...URLS });
+  const sn = (await store.byId(novo.subscriptionId))!;
+  await enviar({ type: 'subscription.activated', providerSubscriptionId: 'sub_novo', providerCheckoutId: sn.providerCheckoutId, providerCustomerId: 'cus', externalId: novo.subscriptionId, at: T0, trialEnd: null });
+  await enviar({ type: 'payment.succeeded', providerSubscriptionId: 'sub_novo', at: T0, payment: { id: 'inv_novo', amount: 1990 } });
+  // a pessoa paga também o link antigo: vira órfã
+  const sv = (await store.byId(velho.subscriptionId))!;
+  await enviar({ type: 'payment.succeeded', providerSubscriptionId: 'sub_velho', externalId: velho.subscriptionId, at: T0, payment: { id: 'inv_velho', amount: 1990 } });
+  await enviar({ type: 'subscription.activated', providerSubscriptionId: 'sub_velho', providerCheckoutId: sv.providerCheckoutId, providerCustomerId: 'cus', externalId: velho.subscriptionId, at: T0, trialEnd: null });
+  await enviar(estorno({ sub: 'sub_velho', inv: 'inv_velho', total: 1990 }));
+  const h = await billing.admin.listPayments('g1');
+  assert.deepEqual(h.filter((p) => p.kind === 'reversal').map((p) => p.amount), [1990]);
+  const b = await billing.admin.balance(partner.id);
+  assert.equal(b.available + b.pending, 597, 'fica só a do pagamento que vale');
+  assert.equal((await billing.access('g1')).active, true, 'o estorno do órfão não corta a assinatura que vale');
+});
+
+test('cota de testes não passa do limite com dois pedidos ao mesmo tempo', async () => {
+  const { billing, partner } = await comRevendedora();
+  await billing.admin.savePartner({ ...REV, id: partner.id, trialQuota: 1 });
+  for (const g of ['g1', 'g2']) await billing.referrals.attach({ code: 'fulana', referenceId: g, userId: 'dono' });
+  const r = await Promise.allSettled([billing.partners.grantTrial('rev_u', 'g1'), billing.partners.grantTrial('rev_u', 'g2')]);
+  assert.deepEqual(r.map((x) => x.status).sort(), ['fulfilled', 'rejected']);
+});
+
+test('a cota reabre 30 dias depois do teste mais antigo, não antes', async () => {
+  const { billing, avancar, partner } = await comRevendedora();
+  await billing.admin.savePartner({ ...REV, id: partner.id, trialQuota: 1 });
+  for (const g of ['g1', 'g2']) await billing.referrals.attach({ code: 'fulana', referenceId: g, userId: 'dono' });
+  await billing.partners.grantTrial('rev_u', 'g1');
+  avancar(29);
+  await assert.rejects(billing.partners.grantTrial('rev_u', 'g2'), { code: 'partner_trial_quota' });
+  avancar(1);
+  await billing.partners.grantTrial('rev_u', 'g2');
+});
+
+test('outra revendedora não vê nem dá teste no cliente da primeira', async () => {
+  const { billing } = await comRevendedora();
+  await billing.admin.savePartner({ ...REV, userId: 'rev2', code: 'beltrana' });
+  await billing.referrals.attach({ code: 'fulana', referenceId: 'g1', userId: 'dono', viewAccess: true });
+  assert.equal(await billing.referrals.canView('rev2', 'g1'), false);
+  await assert.rejects(billing.partners.grantTrial('rev2', 'g1'), { code: 'not_your_client' });
+});
+
+test('editar uma revendedora desligada não a reativa', async () => {
+  const { billing, partner } = await comRevendedora();
+  await billing.admin.endPartner(partner.id, { endCommissions: false });
+  const p = await billing.admin.savePartner({ ...REV, id: partner.id, name: 'Fulana Silva' });
+  assert.equal(p.active, false);
+  assert.equal(await billing.referrals.partnerByCode('fulana'), null);
+});
+
+test('dois cadastros simultâneos com o mesmo código: um entra, o outro recebe partner_code_taken', async () => {
+  const { billing } = await montar();
+  const r = await Promise.allSettled([billing.admin.savePartner(REV), billing.admin.savePartner({ ...REV, userId: 'rev2' })]);
+  assert.equal(r.filter((x) => x.status === 'fulfilled').length, 1);
+  assert.equal((r.find((x) => x.status === 'rejected') as PromiseRejectedResult).reason.code, 'partner_code_taken');
+});
+
+test('admin editando o cupom dela sem dizer a dona mantém a dona', async () => {
+  const { billing, partner } = await comRevendedora();
+  await billing.partners.saveCoupon('rev_u', { code: 'fulana10', value: 10 });
+  await billing.admin.saveCoupon({ code: 'FULANA10', kind: 'percent', value: 10, plans: null, maxRedemptions: null, startsAt: null, expiresAt: null, active: false, notes: null });
+  assert.equal((await billing.partners.coupons('rev_u'))[0]?.active, false);
+  assert.deepEqual((await billing.partners.coupons('rev_u')).map((c) => c.code), ['FULANA10']);
+  assert.ok(partner.id);
+});
+
+test('cupom no teto exato é aceito', async () => {
+  const { billing } = await comRevendedora();
+  assert.equal((await billing.partners.saveCoupon('rev_u', { code: 'teto', value: 20 })).value, 20);
+});
+
+test('vínculo pelo admin: origem admin, vale mesmo sendo a conta dela, respeita já pagou e já vinculada', async () => {
+  const { billing, assinar, partner } = await comRevendedora();
+  const r = await billing.admin.attachReferral({ partnerId: partner.id, referenceId: 'g1', adminId: 'rev_u' });
+  assert.equal(r.source, 'admin');
+  assert.equal(r.acceptedBy, 'rev_u');
+  await assert.rejects(billing.admin.attachReferral({ partnerId: partner.id, referenceId: 'g1', adminId: 'adm' }), { code: 'reference_already_referred' });
+  await assinar('g2');
+  await assert.rejects(billing.admin.attachReferral({ partnerId: partner.id, referenceId: 'g2', adminId: 'adm' }), { code: 'reference_already_paid' });
+});
+
+test('saldo: a próxima liberação é a mais cedo; estorno dentro do prazo não deixa o disponível negativo', async () => {
+  const { billing, assinar, enviar, avancar, partner } = await comRevendedora();
+  for (const g of ['g1', 'g2']) await billing.referrals.attach({ code: 'fulana', referenceId: g, userId: 'dono' });
+  await assinar('g1');
+  avancar(5);
+  await assinar('g2');
+  let b = await billing.admin.balance(partner.id);
+  assert.equal(b.nextReleaseAt?.toISOString(), new Date(T0.getTime() + 30 * DIA).toISOString());
+  await enviar(estorno({ sub: 'sub_g2', inv: 'inv_g2_1', total: 1000, partial: true, at: new Date(T0.getTime() + 5 * DIA) }));
+  b = await billing.admin.balance(partner.id);
+  assert.deepEqual([b.available, b.pending], [0, 597 + 597 - 300]);
+});
+
+test('situação do cliente: vencida, atrasada (conta como pagando) e cancelada no fim do período', async () => {
+  const { billing, assinar, enviar, avancar, agora } = await comRevendedora();
+  for (const g of ['g1', 'g2', 'g3']) await billing.referrals.attach({ code: 'fulana', referenceId: g, userId: 'dono' });
+  await assinar('g1');
+  await assinar('g2');
+  await assinar('g3');
+  await enviar({ type: 'subscription.payment_failed', providerSubscriptionId: 'sub_g2', attempt: 1 });
+  await enviar({ type: 'subscription.cancel_scheduled', providerSubscriptionId: 'sub_g3', at: T0, cancelAtPeriodEnd: true });
+  let o = (await billing.partners.overview('rev_u', { since: T0 }))!;
+  const st = () => Object.fromEntries(o.clients.map((c) => [c.referenceId, c.status]));
+  assert.deepEqual(st(), { g1: 'active', g2: 'past_due', g3: 'canceled' });
+  assert.equal(o.stats.active, 2);
+  // o gateway encerra no fim do período: depois dele, sem plano
+  avancar(31);
+  await enviar({ type: 'subscription.canceled', providerSubscriptionId: 'sub_g3', at: agora(), exhausted: false });
+  avancar(1);
+  o = (await billing.partners.overview('rev_u', { since: T0 }))!;
+  assert.equal(st().g3, 'expired');
+});
+
+test('números do mês descontam o estorno', async () => {
+  const { billing, assinar, enviar } = await comRevendedora();
+  await billing.referrals.attach({ code: 'fulana', referenceId: 'g1', userId: 'dono' });
+  await assinar('g1');
+  await enviar(estorno({ inv: 'inv_g1_1', total: 1000, partial: true }));
+  const o = (await billing.partners.overview('rev_u', { since: T0 }))!;
+  assert.deepEqual([o.stats.revenueSince, o.stats.commissionSince], [990, 297]);
+});
+
+test('lista do admin conta só vínculos vivos; a área ainda mostra os pagamentos de quando o vínculo valia', async () => {
+  const { billing, assinar, renovar, avancar, partner } = await comRevendedora();
+  await billing.referrals.attach({ code: 'fulana', referenceId: 'g1', userId: 'dono' });
+  await assinar('g1');
+  await billing.admin.detachReferral('g1');
+  avancar(31);
+  await renovar('g1', 2);
+  assert.equal((await billing.admin.listPartners()).find((p) => p.id === partner.id)?.clients, 0);
+  const o = (await billing.partners.overview('rev_u', { since: T0 }))!;
+  assert.deepEqual(o.payments.map((p) => [p.amount, p.commission]), [[1990, 597]], 'extrato fecha com o saldo');
+  const b = await billing.admin.balance(partner.id);
+  assert.equal(b.available + b.pending, 597);
+});
+
+test('estorno de centavos sem comissão a descontar aparece no extrato dela', async () => {
+  const { billing, assinar, enviar } = await comRevendedora();
+  await billing.referrals.attach({ code: 'fulana', referenceId: 'g1', userId: 'dono' });
+  await assinar('g1');
+  await enviar(estorno({ inv: 'inv_g1_1', total: 1, partial: true }));
+  const o = (await billing.partners.overview('rev_u', { since: T0 }))!;
+  assert.deepEqual(o.payments.map((p) => [p.kind, p.amount, p.commission]), [['payment', 1990, 597], ['reversal', 1, 0]]);
 });

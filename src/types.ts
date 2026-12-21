@@ -251,7 +251,8 @@ export type BillingEvent =
   /**
    * Estorno ou chargeback: acesso termina já, menos no estorno parcial (`partial`), que só fica registrado.
    * O gateway diz o checkout (AbacatePay) ou a assinatura (Stripe). Com `providerPaymentId` e `amount` (total
-   * estornado daquele pagamento até agora), o estorno entra no histórico de pagamentos.
+   * estornado daquele pagamento até agora), o estorno entra no histórico de pagamentos. `amount` nulo num estorno
+   * que não é parcial (contestação perdida): estorna o que sobrou do pagamento.
    */
   | { type: 'payment.reversed'; providerCheckoutId: string | null; providerSubscriptionId?: string | null; at: Date; reason: 'refund' | 'dispute'; partial?: boolean; providerPaymentId?: string | null; amount?: number | null }
   | { type: 'ignored' };
