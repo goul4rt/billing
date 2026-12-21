@@ -15,7 +15,7 @@ let sql: any = null;
 if (PG) {
   if (!/test/i.test(new URL(PG).pathname)) throw new Error('BILLING_TEST_PG: o nome do banco precisa ter "test" (ele é apagado)');
   const postgres = (await import('postgres')).default;
-  sql = postgres(PG, { max: 1, onnotice: () => {} });
+  sql = postgres(PG, { max: 4, onnotice: () => {} }); // mais de uma conexão, como no app: transações concorrentes de verdade
   await sql.unsafe('DROP SCHEMA IF EXISTS billing CASCADE');
   await sql.unsafe(await readFile(new URL('./schema.sql', import.meta.url), 'utf8'));
   after(() => sql.end());

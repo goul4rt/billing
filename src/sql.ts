@@ -23,7 +23,9 @@ export function fromPrisma(client: any, opts: { timeout?: number } = {}): SqlExe
 /** postgres.js (`sql.unsafe` + `sql.begin`). */
 export function fromPostgresJs(sql: any): SqlExecutor {
   const ex = (c: any, inTx: boolean): SqlExecutor => ({
-    query: async (text, params = []) => [...(await c.unsafe(text, params as any[]))],
+    // o postgres.js serializa de novo como JSON o parâmetro tipado jsonb (o texto já pronto virava uma string JSON):
+    // tipado como text, o cast para jsonb é do banco
+    query: async (text, params = []) => [...(await c.unsafe(text.replace(/(\$\d+)::jsonb/g, '$1::text::jsonb'), params as any[]))],
     transaction: (fn) => (inTx || !c.begin ? fn(ex(c, inTx)) : Promise.resolve(c.begin((tx: any) => fn(ex(tx, true))))),
   });
   return ex(sql, false);
