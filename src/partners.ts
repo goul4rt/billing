@@ -373,6 +373,7 @@ export function createPartners(d: Deps) {
         await ps().updateReferral(r.id, { endedAt: d.now() });
       },
 
+      getPartner: (id: string) => ps().getPartner(id),
       listReferrals: (f: { partnerId?: string; referenceId?: string }) => ps().listReferrals(f),
       balance: saldo,
       listCommissions: (partnerId: string) => ps().listCommissions({ partnerId }),
